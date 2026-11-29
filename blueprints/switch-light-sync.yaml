@@ -12,6 +12,9 @@ blueprint:
     instead of ambushing the next turn-on. The same path also catches a "self-boot"
     — a bulb that powers itself up at its firmware boot level with no user or
     automation behind it — and restores the saved state instead of leaving it lit.
+    A restore that switches off a light glowing at that boot level first sends one ON
+    at the same level: after re-powering, these bulbs can ignore a plain OFF and keep
+    glowing for good while reporting OFF, and an ON followed by an OFF clears it.
     A light that switches itself OFF while the switch is still ON (a known firmware
     fault) is re-driven to the switch with no transition, so it returns immediately,
     instead of being synced off. "Switched itself off" means no service call is
@@ -123,9 +126,12 @@ blueprint:
         Only relevant when "Restore previous state" is selected. If the light comes
         back on at a brightness at or below this value (0–255 scale), it is treated
         as a firmware boot rather than a user action. Use this for lights whose
-        firmware boots at 1 % (brightness ≈ 3). Set to 0 to disable boot detection
-        and recovery priming entirely — the snapshot is still restored when the light
-        returns from unavailable, but a self-boot can no longer be recognised.
+        firmware boots at 1 % (brightness ≈ 3). A restore that switches off a light
+        found at or below this level first turns it on at exactly this level, because
+        a re-powered bulb can ignore a plain OFF and keep glowing. Set to 0 to disable
+        boot detection, recovery priming and that ON entirely — the snapshot is still
+        restored when the light returns from unavailable, but a self-boot can no
+        longer be recognised.
       default: 0
       selector:
         number:
@@ -144,7 +150,12 @@ blueprint:
         than something dim on purpose: these bulbs retain the last level they were
         commanded to and light up at it on a plain turn-on, so whatever you set here
         is also the level they will "remember" after a recovery that ends with the
-        light off. This value is never written to the saved snapshot.
+        light off. With quiet recovery on, that reason does not apply: priming then
+        runs only before a restore that ends ON, which sets its own level moments
+        later, so a dim value (e.g. 26, about 10 %) spares a full-brightness flash
+        before a dim restore. The level is not what makes priming work; a dim prime
+        spends the fragile cycle as well. This value is never written to the saved
+        snapshot.
       default: 255
       selector:
         number:
@@ -163,6 +174,9 @@ blueprint:
         a light left on after an outage stays frozen at the recovery values for hours.
         When this switch is set, the blueprint clears AL's manual-control flag for this
         light at the end of the recovery path, handing colour/brightness back to AL.
+        With quiet recovery it also marks the light as manually controlled just before
+        the boot-level ON that checks a restore to OFF, so AL cannot raise that ON to
+        its own brightness; the OFF that follows clears the mark.
         The plain on/off sync (Scenario A) sends no attributes and never trips AL, so it
         is unaffected. Leave empty if the light is not under AL.
       default: ""
@@ -242,7 +256,11 @@ blueprint:
         (3) the light is primed only when the restore ends ON. A restore that ends OFF
         is checked with one ON at the firmware boot level (the glow the bulbs already
         show after a power cut) and then switched off, so there is no bright flash at
-        night. The bulbs' fragile first on-cycle is then left to the next turn-on,
+        night. With an Adaptive Lighting switch set, the light is marked as manually
+        controlled in AL just before that ON, because AL's turn-on intercept would
+        otherwise replace the boot level with its own brightness on a light that reads
+        OFF; the OFF clears the mark. The bulbs' fragile first on-cycle is then left
+        to the next turn-on,
         where the spurious-off re-drive covers it when the light reports the drop
         (enable "Re-assert after turn-on" for lights that may not);
         (4) the recovery holds until the light has reported nothing for at least 6 s,
@@ -266,8 +284,10 @@ blueprint:
         within those 5 s cancels it.
         (2) 30 s and 2 min after the light turns off, while both it and the switch are
         still OFF, it is sent one bare turn-off. Fixtures that are off do not change;
-        one still glowing (e.g. it rebooted after the last command) goes off. An on
-        meanwhile cancels it.
+        one still lit because it missed the off goes off. It cannot clear the faint
+        glow a re-powered bulb may keep while reporting OFF (it ignores a plain OFF
+        then); the restore after a power cut clears that itself, with an ON at the
+        boot level before its OFF. An on meanwhile cancels it.
       default: false
       selector:
         boolean: {}
@@ -650,9 +670,16 @@ action:
   # route errors until ~60 s later), the groups read OFF, and fixtures glowed at the
   # boot level for 11 minutes. So 30 s and 2 min after every off, with the light and
   # the switch both OFF, send one bare turn_off: an off fixture does not change, a lit
-  # one goes off. Checked 2026-11-25: Z2M does send an OFF to a group it already reads
-  # off (the optimistic member publish followed at once) — the July 2026 belief that it
-  # suppresses it does not hold. A separate trigger rather than a tail inside the
+  # one that missed the off goes off. It does NOT clear a boot glow: 2026-11-28, after
+  # the next CLU restart, fixtures kept glowing for ~36 h while reporting OFF — the
+  # re-asserts' bare OFFs that night, and a manual turn_off and a brightness 0 on
+  # 2026-11-29, changed nothing; only an ON followed by an OFF cleared it (the
+  # boot-glow off in the pipeline's assert loop). The 11-minute glow of 2026-11-24 was
+  # most likely the same thing. Not done here as ON + OFF: the light then reads OFF, so
+  # AL's intercept would raise the ON to its own brightness, and the ON → OFF would
+  # re-arm this trigger. Checked 2026-11-25: Z2M does send an OFF to a group it already
+  # reads off (the optimistic member publish followed at once) — the July 2026 belief
+  # that it suppresses it does not hold. A separate trigger rather than a tail inside the
   # restore, so no run holds the mode:single slot for it and wall presses are never
   # dropped on its account; it also covers fixtures that miss an ordinary off.
   # Both offs gate on the LIVE light and switch, so a turn-on meanwhile is never undone.
@@ -1275,10 +1302,25 @@ action:
               # changes what the light reports, or a live Z2M would look dead:
               #   target on  → the first prime (prime_brightness - 1 if the light
               #                already reads on at exactly prime_brightness)
-              #   target off, reads on  → turn_off
-              #   target off, reads off → ON at the firmware boot level (the
-              #                threshold): the glow the bulbs already show after a
-              #                power cut, so nothing visible; switched off below.
+              #   target off → ON at the firmware boot level (the threshold, one
+              #                step off it if the light already reads exactly that):
+              #                the glow the bulbs already show after a power cut, so
+              #                nothing visible. With the final OFF below it is the ON
+              #                then OFF that clears a fixture's boot glow (see
+              #                "boot-glow off" in the assert loop); until 2026-11-29 a
+              #                light that read ON got a bare turn_off here, which
+              #                leaves a glowing fixture glowing.
+              #                On an Adaptive Lighting light that reads OFF, AL's
+              #                turn-on intercept would replace this level with its own
+              #                brightness (≥ 10 % at night on the track profile — a
+              #                visible flash; it overwrites the call's brightness for
+              #                any light it adapts that is off, and skips only lights
+              #                already on or marked manual). So with has_al a light that
+              #                reads OFF is first marked manual in AL; the OFF that ends
+              #                the restore clears the mark (AL resets manual control on
+              #                every light.turn_off), the release at the end does when a
+              #                wall press made the restore end ON, and the undelivered
+              #                stop below releases it explicitly.
               # Undelivered → wait up to 10 s and check again, until Zigbee answers
               # or the host boot window ends. Polling the light, not
               # zigbee2mqtt/bridge/state: its retained "online" is replayed on every
@@ -1324,20 +1366,29 @@ action:
                                              state_attr(target_light_id, 'brightness') | int(0)
                                                == prime_brightness | int)
                                          else prime_brightness | int }}
-                            - conditions:
-                                - condition: state
-                                  entity_id: !input target_light
-                                  state: "on"
-                              sequence:
-                                - service: light.turn_off
-                                  target:
-                                    entity_id: !input target_light
                           default:
+                            # Mark manual first on a light that reads OFF (see above).
+                            - if:
+                                - condition: template
+                                  value_template: "{{ has_al and not is_state(target_light_id, 'on') }}"
+                              then:
+                                - service: adaptive_lighting.set_manual_control
+                                  target:
+                                    # Templated (not !input) — see the AL release at the end.
+                                    entity_id: "{{ adaptive_lighting_switch_id }}"
+                                  data:
+                                    lights: ["{{ target_light_id }}"]
+                                    manual_control: true
                             - service: light.turn_on
                               target:
                                 entity_id: !input target_light
                               data:
-                                brightness: "{{ recovery_brightness_threshold | int }}"
+                                brightness: >-
+                                  {% set t = recovery_brightness_threshold | int %}
+                                  {{ ((t - 1) if t > 1 else (t + 1))
+                                     if (is_state(target_light_id, 'on') and
+                                         state_attr(target_light_id, 'brightness') | int(0) == t)
+                                     else t }}
                         # Wakes on any report from the light (delivery), or on a wall
                         # press; otherwise re-checks after 10 s.
                         - wait_for_trigger:
@@ -1384,6 +1435,21 @@ action:
                       - condition: template
                         value_template: "{{ not delivered }}"
                     then:
+                      # Undo any AL manual mark set by the check: no OFF follows on
+                      # this path to clear it, and a latched light would not be adapted
+                      # on its next turn-on. Unconditional with has_al (the mark may
+                      # have been set on any pass); this only runs within the host
+                      # boot window, when AL's in-memory flags were just reset anyway.
+                      - if:
+                          - condition: template
+                            value_template: "{{ has_al }}"
+                        then:
+                          - service: adaptive_lighting.set_manual_control
+                            target:
+                              entity_id: "{{ adaptive_lighting_switch_id }}"
+                            data:
+                              lights: ["{{ target_light_id }}"]
+                              manual_control: false
                       - event: switch_light_sync_recovery_failed
                         event_data:
                           light: "{{ target_light_id }}"
@@ -1420,7 +1486,14 @@ action:
               # needs a real ON at a sensible level, which at night is a bright flash
               # in a room that is about to go dark. The fragile cycle then falls on the
               # next turn-on, where the spurious-firmware-off branch re-drives the
-              # drop, and Scenario A's wake lifts the remembered boot level.
+              # drop. The remembered boot level is lifted on that turn-on only on an
+              # Adaptive Lighting light (AL's intercept adds its brightness to a turn-on
+              # of a light that reads OFF); Scenario A has had no wake step of its own
+              # since 27eb974, and needs_wake never fires on a commanded turn-on. Skipping
+              # the prime also drops the commanded ON that used to come before a
+              # restore's OFF, and without one a re-powered fixture can keep glowing
+              # (2026-11-28); the boot-glow off in the assert loop sends that ON at the
+              # glow level instead.
               - if:
                   - condition: template
                     value_template: >-
@@ -1544,6 +1617,54 @@ action:
                                         entity_id: !input target_light
                                       data: "{{ {} if follow_switch else apply_data }}"
                               default:
+                                # ── Boot-glow off (2026-11-29) ──────────────────
+                                # A TS0502B that re-powered and was then sent only an
+                                # OFF can keep glowing at its boot level for good while
+                                # reporting OFF: a further OFF, or brightness 0, does
+                                # nothing; a commanded ON followed by an OFF clears it.
+                                # 2026-11-28 02:48, a Grenton CLU restart power-cycled
+                                # the hall, living room and office tracks: the
+                                # self-boot restores (target off; quiet_recovery, so no
+                                # prime) sent bare OFFs, the groups read OFF, and the
+                                # fixtures glowed for ~36 h — through eight more
+                                # self-reported ONs on 2026-11-29 14:56, each answered
+                                # by a bare OFF. Cleared on 2026-11-29 by an ON at the
+                                # boot level (or a bare ON, which lit them at the
+                                # remembered boot level) followed ~1 s later by this
+                                # automation's plain turn_off, on all three groups. Not
+                                # tested: whether it also clears within seconds of
+                                # power returning.
+                                #
+                                # So a restore that switches off a light reading ON at
+                                # the boot level (or ON before its brightness arrived) —
+                                # a self-boot, a boot glow, a fixture booting mid-run —
+                                # first sends one ON at the threshold, then the OFF. No
+                                # visible flash: the threshold is the glow level, and
+                                # Adaptive Lighting cannot raise it, because AL's
+                                # intercept skips a light that already reads ON. The OFF
+                                # resets AL's manual control (AL does so on every
+                                # light.turn_off), so nothing stays latched. After a host
+                                # boot (quiet_recovery) the delivery check's own ON at the
+                                # boot level comes before this OFF in any case. Without
+                                # the threshold (0) there is no boot level to recognise
+                                # or to send, and a plain OFF is sent as before.
+                                - if:
+                                    - condition: template
+                                      value_template: >-
+                                        {{ intent == 'restore'
+                                           and recovery_brightness_threshold | int > 0
+                                           and is_state(target_light_id, 'on')
+                                           and (state_attr(target_light_id, 'brightness') is none or
+                                                state_attr(target_light_id, 'brightness') | int(0)
+                                                  <= recovery_brightness_threshold | int) }}
+                                  then:
+                                    - service: light.turn_on
+                                      target:
+                                        entity_id: !input target_light
+                                      data:
+                                        brightness: "{{ recovery_brightness_threshold | int }}"
+                                        transition: 0
+                                    - delay: "00:00:01"
                                 - service: light.turn_off
                                   target:
                                     entity_id: !input target_light
@@ -1866,9 +1987,12 @@ action:
               # start re-adapting and the save could snapshot a mid-adapt value. Read the
               # state, persist it, THEN release AL.
               #
-              # Guarded on is_state('on'): a restore that ends 'off' sent no attributes
-              # (apply_data is empty, bare turn_off), so there is nothing for AL to have
-              # latched. Only the restore and needs_wake paths attribute the light;
+              # Guarded on is_state('on'): a restore that ends 'off' either commanded
+              # nothing or sent a light.turn_off, and AL resets manual control on every
+              # turn_off — which also clears the latch of the boot-glow off's ON at the
+              # threshold and the manual mark set before the delivery check (after which
+              # the first assert pass always commands). So nothing is left latched.
+              # Only the restore and needs_wake paths attribute the light;
               # ordinary observe on/off does not, hence the intent test rather than
               # clearing unconditionally. A bare restore (a CLU restart) attributes
               # nothing, so it releases nothing — a genuine manual override survives.
