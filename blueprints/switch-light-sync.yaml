@@ -21,10 +21,11 @@ blueprint:
     behind the off: Home Assistant created the state's context at the moment of the
     report. Every deliberate off arrives in its caller's context and is synced to the
     switch, including callers that carry no user and no parent (Assist voice
-    satellites, HomeKit Bridge, time-triggered automations). Two inherited contexts
-    still count as the device: an off within HA's ~5 s context window after an
-    Adaptive Lighting command (AL never turns a light off), and an off in the same
-    context that just turned the light on (one command cannot mean both). The mirror
+    satellites, HomeKit Bridge, time-triggered automations). An off in the same
+    context that just turned the light on still counts as the device (one command
+    cannot mean both). Optionally (for bulbs that drop after an Adaptive Lighting
+    colour change), so does an off that follows the light's own acknowledgement of an
+    Adaptive Lighting command in that command's context. The mirror
     image is handled too: a light that turns itself back ON in the very context that
     just switched it off (a late fixture report) while the switch is OFF is switched off
     again instead of turning the switch on. A self-off or such a late ON that lands
@@ -296,6 +297,23 @@ blueprint:
       default: false
       selector:
         boolean: {}
+    al_off_is_device:
+      name: Off right after Adaptive Lighting is a device fault (optional)
+      description: >
+        Off keeps every off that carries an Adaptive Lighting context deliberate:
+        the switch follows it. Turn on only for bulbs that switch themselves off
+        right after an Adaptive Lighting colour change (TS0502B on Zigbee2MQTT). An
+        off then counts as the device, and the light is switched back on while the
+        Grenton switch is ON, when the light first reported Adaptive Lighting's
+        change and then went off, both in Adaptive Lighting's context. Home Assistant
+        files a state change under the most recent command sent to the light, so an
+        off by an automation or the app that is followed within a fraction of a second
+        by an Adaptive Lighting adapt is also filed under Adaptive Lighting. Requiring
+        the light to have answered Adaptive Lighting first keeps that off deliberate.
+        Leave this off on lights without the fault.
+      default: false
+      selector:
+        boolean: {}
     clu_boot_sensor:
       name: Grenton CLU last-boot sensor
       description: >
@@ -327,6 +345,7 @@ variables:
   settle_time: !input settle_time
   quiet_recovery: !input quiet_recovery
   reassert_after_turn_on: !input reassert_after_turn_on
+  al_off_is_device: !input al_off_is_device
   # Whether a persistent state store is configured.
   has_store: "{{ state_store_id not in ['', 'unknown', 'unavailable', none] }}"
   # Whether an Adaptive Lighting switch is configured for this light. When true, the
@@ -373,18 +392,37 @@ variables:
   #      17:25:39). Such calls are deliberate and now sync to the switch like any
   #      other off.
   #
-  #   2. an OFF whose context ID is AL's (and no user) → also the device. A
-  #      firmware self-off landing within 5 s of an AL adapt inherits AL's context
-  #      (with the calling automation as parent_id). AL never turns a light off, so
-  #      an off in its context is never AL's decision. Diagnosed 2026-09-28
-  #      (hall_track, trace ab9beeee): the grace-period automation cleared
-  #      manual_control, AL adapted, the TS0502B group dropped off 1 s later, and with
-  #      parent_id set the off was taken for intentional — the switch was synced off
-  #      and the store saved {"state":"off"}. Deliberately limited to OFF: after every
-  #      turn-on AL adapts in a context whose parent is the turn-on's own (the
-  #      user's) context, so an ON in AL's context is routinely the tail of a
-  #      deliberate action. Counting those as unintentional would let needs_wake
-  #      fight AL's night-time brightness.
+  #   2. (only with al_off_is_device) ON → OFF where BOTH states carry the same AL
+  #      context and no user → the device. A firmware self-off landing within 5 s of
+  #      an AL adapt inherits AL's context (with the calling automation as
+  #      parent_id). AL never turns a light off, so an off in its context is never
+  #      AL's decision. Diagnosed 2026-09-28 (hall_track, trace ab9beeee): the
+  #      grace-period automation cleared manual_control, AL adapted, the TS0502B
+  #      group dropped off 1 s later, and with parent_id set the off was taken for
+  #      intentional — the switch was synced off and the store saved
+  #      {"state":"off"}. ~15 such drops a day on the track groups (2026-12-05).
+  #      Deliberately limited to OFF: after every turn-on AL adapts in a context
+  #      whose parent is the turn-on's own (the user's) context, so an ON in AL's
+  #      context is routinely the tail of a deliberate action. Counting those as
+  #      unintentional would let needs_wake fight AL's night-time brightness.
+  #
+  #      Why the from_state must be in that same AL context (2026-12-05): a state
+  #      carries the context of the LAST call that touched the entity, not of the
+  #      call that caused it. bathroom_led 20:04:56: an automation's light.turn_off
+  #      at .264, AL's adapt light.turn_on at .269 (set_manual_control false
+  #      re-adapted), the Shelly reported the off at .523 — in AL's context. The
+  #      bare AL test took it for the device and re-lit the strip 175 ms later. A
+  #      real drop follows AL's command being ANSWERED: the group first writes AL's
+  #      new colour as an ON in AL's context, then goes off (5/5 track drops checked
+  #      that day: ON write 0.1–0.5 s after AL's call, off 0.7–2.1 s after it). A
+  #      deliberate off racing AL has an older ON, in another context, as its
+  #      from_state. Residual: AL adapts twice around a deliberate off and the light
+  #      answers the first adapt only after the second was sent — the answer then
+  #      carries the second adapt's context and the off reads as the device.
+  #      Opt-in because the fault is the TS0502B's: other lights gain nothing from
+  #      the clause and keep only its risk. The live-state copies of this clause
+  #      (both repeat loops, `yielded`, the missed self-off step) have no from_state
+  #      and keep the bare AL test, gated by the input.
   #
   #   3. ON → OFF in ONE context that itself turned the light on (the light became on
   #      after that context was created) → the device. One command switches a light
@@ -411,7 +449,9 @@ variables:
     {%- for ch in c.id[:10] | upper %}{% set ns.t = ns.t * 32 + ulid_alphabet.find(ch) %}{% endfor %}
     {{- (c.user_id is none and c.parent_id is none
         and ((s.last_updated.timestamp() * 1000) | int - ns.t) | abs <= 1)
-       or (s.state == 'off' and c.user_id is none and al_context_marker in c.id)
+       or (al_off_is_device and s.state == 'off' and c.user_id is none
+           and al_context_marker in c.id
+           and f is not none and f.state == 'on' and f.context.id == c.id)
        or (s.state == 'off' and f is not none and f.state == 'on'
            and f.context.id == c.id
            and (f.last_changed.timestamp() * 1000) | int >= ns.t) }}
@@ -917,8 +957,9 @@ action:
       # no user and no parent (until 2026-11-18 those were mistaken for the device
       # and re-lit). When the drop lands within ~5 s of an AL command it inherits
       # AL's context instead — that case reached the pipeline until 2026-09-28 and was
-      # persisted as the light's real state; within ~5 s of whatever turned the light
-      # on, it inherits that turn-on's context (clause 3 of the definition).
+      # persisted as the light's real state (claimed only with al_off_is_device, and
+      # only after the light answered AL in that context — see clause 2); within
+      # ~5 s of whatever turned the light on, it inherits that turn-on's context (clause 3 of the definition).
       #
       # Left to the pipeline/catch-all this off is taken for the light's own state:
       # the switch is synced OFF and (on a restore_previous instance) the store is
@@ -1028,7 +1069,8 @@ action:
                   # re-drives carry this run's context.id) nor unintentional per
                   # `unintentional_change`, applied here to the live state. So a
                   # repeat self-off in AL's context — AL re-adapting after our re-drive
-                  # — is re-driven rather than taken for a decision.
+                  # — is re-driven rather than taken for a decision (with al_off_is_device;
+                  # here on the live state, without clause 2's from_state test).
                   value_template: >-
                     {% set s = states[target_light_id] %}
                     {% set c = s.context %}
@@ -1040,7 +1082,7 @@ action:
                            not (c.user_id is none and
                                 ((c.parent_id is none and
                                   ((s.last_updated.timestamp() * 1000) | int - ns.t) | abs <= 1) or
-                                 (is_state(target_light_id, 'off') and
+                                 (al_off_is_device and is_state(target_light_id, 'off') and
                                   al_context_marker in c.id)))) }}
 
       # ─────────────────────────────────────────────────────────────────────────
@@ -1115,7 +1157,7 @@ action:
                            not (c.user_id is none and
                                 ((c.parent_id is none and
                                   ((s.last_updated.timestamp() * 1000) | int - ns.t) | abs <= 1) or
-                                 (is_state(target_light_id, 'off') and
+                                 (al_off_is_device and is_state(target_light_id, 'off') and
                                   al_context_marker in c.id)))) }}
 
       # ─────────────────────────────────────────────────────────────────────────
@@ -1224,7 +1266,8 @@ action:
                   # Neither user_id nor parent_id is enough: a Grenton wall-switch press
                   # reaches the light through Scenario A with user_id null, and a voice
                   # satellite's or HomeKit's call has neither. Only a context HA minted
-                  # for the report itself (or an off in AL's context, or an off in the
+                  # for the report itself (or, opt-in, an off after the light answered AL in
+                  # AL's context, or an off in the
                   # same context that turned the light on) separates a
                   # device-originated report from every path HA itself can take. On
                   # this path that also keeps a voice turn-on that lands at the boot
@@ -1790,6 +1833,7 @@ action:
                           #   spurious flip    → a context HA minted for the report (ID
                           #                      time == last_updated) — or an OFF
                           #                      inheriting an AL command's context
+                          #                      (al_off_is_device only)
                           #   user action      → user_id set
                           #   other automation → a parent that is not ours
                           #   anonymous caller → no user, no parent, but not minted: a
@@ -1813,7 +1857,7 @@ action:
                                 not (c.user_id is none and
                                      ((c.parent_id is none and
                                        ((s.last_updated.timestamp() * 1000) | int - ns.t) | abs <= 1) or
-                                      (is_state(target_light_id, 'off') and
+                                      (al_off_is_device and is_state(target_light_id, 'off') and
                                        al_context_marker in c.id)))) }}
               # ── Missed self-off (observe) ────────────────────────────────────
               # The light went OFF while this run held the mode:single slot, so that
@@ -1828,7 +1872,9 @@ action:
               #
               # So apply `unintentional_change` to the live off, with the ON that
               # started this run as its from_state: the three clauses of the top-level
-              # definition, inlined — keep in lockstep. Device → re-drive like the
+              # definition, inlined — keep in lockstep (clause 2 without its from_state
+              # test: the immediate predecessor of the live off is not visible here).
+              # Device → re-drive like the
               # spurious-firmware-off branch (one pass; its echo starts a new run that
               # checks again) and stop: no sync, no save. Deliberate → falls through.
               - if:
@@ -1844,7 +1890,8 @@ action:
                          and s.state == 'off' and is_state(grenton_switch_id, 'on')
                          and ((c.user_id is none and c.parent_id is none
                                and ((s.last_updated.timestamp() * 1000) | int - ns.t) | abs <= 1)
-                              or (c.user_id is none and al_context_marker in c.id)
+                              or (al_off_is_device and c.user_id is none
+                                  and al_context_marker in c.id)
                               or (f.context.id == c.id
                                   and (f.last_changed.timestamp() * 1000) | int >= ns.t)) }}
                 then:
@@ -1949,7 +1996,7 @@ action:
                        not (c.user_id is none and
                             ((c.parent_id is none and
                               ((s.last_updated.timestamp() * 1000) | int - ns.t) | abs <= 1) or
-                             (is_state(target_light_id, 'off') and
+                             (al_off_is_device and is_state(target_light_id, 'off') and
                               al_context_marker in c.id))) }}
                   sync_to: >-
                     {% set goal = states(grenton_switch_id)
