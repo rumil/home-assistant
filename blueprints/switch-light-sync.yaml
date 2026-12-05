@@ -29,7 +29,12 @@ blueprint:
     just switched it off (a late fixture report) while the switch is OFF is switched off
     again instead of turning the switch on. A self-off or such a late ON that lands
     while another run of this automation is still deciding is caught the same way
-    instead of being synced to the switch. Because a fixture can also go dark
+    instead of being synced to the switch; if the run that held it was doing
+    something else, it is caught 3 s later, when the light's brightness and colour
+    reports repeat the change, and the light is then re-driven to the switch. When
+    the Grenton switch only echoes this automation's own sync (it already shows what
+    the light shows), that run ends at once instead of saving again, so it does not
+    hide the self-off that often follows a turn-on. Because a fixture can also go dark
     without the group ever reading OFF (a lost report, or only some fixtures dropping),
     3 s after every Adaptive Lighting colour change the light is sent one bare turn-on
     while the switch is ON: lit fixtures do not change, dark ones come back. Optionally
@@ -561,6 +566,12 @@ trigger:
   # fires. Safe for what this trigger exists to catch: a genuine firmware boot sits
   # at 1 % indefinitely, so it still fires, just 3 s later. light_changed is
   # deliberately NOT debounced — the off/on sync must stay immediate.
+  #
+  # Side effect, relied on since 2026-12-05: HA nulls brightness while a light is
+  # off, so this also fires 3 s after every on→off (and after an off→on whose
+  # brightness then holds), carrying that change's own from_state/to_state — a
+  # replay of a light_changed that mode:single may have dropped. The spurious-off and
+  # reverted-off branches claim those replays. light_ct below does the same.
   - platform: state
     entity_id: !input target_light
     attribute: brightness
@@ -569,9 +580,11 @@ trigger:
 
   # The light's colour temperature changed and held for 3 s — in practice an Adaptive
   # Lighting adapt that sent moveToColorTemp, the command after which these TS0502B
-  # bulbs switch themselves off at the end of the transition. Feeds only the AL
-  # re-assert step at the top of the action; no branch below claims it. The 3 s
-  # `for` puts the re-assert after AL's transition (1 s on every profile) has ended.
+  # bulbs switch themselves off at the end of the transition. Feeds the AL re-assert
+  # step at the top of the action. The 3 s `for` puts the re-assert after AL's
+  # transition (1 s on every profile) has ended. Like light_low it also replays every
+  # on→off / off→on 3 s later (the colour is null while off); only the spurious-off
+  # and reverted-off branches claim those replays (2026-12-05).
   - platform: state
     entity_id: !input target_light
     attribute: color_temp_kelvin
@@ -728,11 +741,34 @@ action:
       # switch came back from unavailable with no CLU restart, disagreeing with a
       # light that has not changed since) — the same intent, arriving late. Every
       # instance, store or not.
+      #
+      # A switch change the light already matches — the echo of this automation's
+      # own sync — ends at once, without a save (2026-12-05, see the first step).
       # ─────────────────────────────────────────────────────────────────────────
       - conditions:
           - condition: template
             value_template: "{{ trigger.id == 'grenton_changed' or outage_press }}"
         sequence:
+          # ── Nothing to drive (2026-12-05) ───────────────────────────────────
+          # The switch already shows what the light shows: in practice the CLU's echo
+          # of this automation's own switch sync (pipeline observe, catch-all, a
+          # restore), ~0.6 s after it. The run that synced has already saved, and
+          # there is nothing to drive, so end at once instead of holding the
+          # mode:single slot through the save's 1 s settle. That hold was the window
+          # in which the post-turn-on firmware drop landed after every light-side
+          # turn-on (hall_track 2026-12-04, 5×: the drop came 0.15–0.9 s after the
+          # echo): its light_changed was dropped, this save stored {"state":"off"},
+          # and the room stayed dark. Now that off reaches the spurious-off branch
+          # live and is re-driven within ~0.2 s. A press changes the switch away from
+          # the light, so it does not stop here — a quick ON then OFF from the wall is
+          # untouched; nor does `outage_press`, which requires a disagreement. (A press
+          # that happens to agree, because the two were already out of sync, has
+          # nothing to drive either; it no longer re-saves the light's state.)
+          - if:
+              - condition: template
+                value_template: "{{ states(grenton_switch_id) == states(target_light_id) }}"
+            then:
+              - stop: "The switch already matches the light: nothing to drive or save"
           # Drive the light to match the switch immediately — no settle up front, so
           # a wall-switch press has no visible lag.
           - choose:
@@ -895,6 +931,25 @@ action:
       # switch. A normal off still falls through to the branches below, because it
       # carries its caller's context and fails the unintentional test here.
       #
+      # REPLAYED OFF (2026-12-05). An off that lands while another run holds the
+      # mode:single slot has its own light_changed dropped, and nothing else saw it
+      # as the device: hall_track 2026-12-04, five times in 40 min, the post-turn-on
+      # drop (~2.2–2.7 s after an occupancy turn-on) landed inside Scenario A's save
+      # wait on the echo of this automation's own switch sync; 3 s later the
+      # light_low run reached the pipeline, which synced the switch OFF — the room
+      # stayed dark. That light_low run WAS the off, replayed: HA nulls a light's
+      # brightness and colour while it is off, so light_low and light_ct fire 3 s
+      # after every on→off (each `for: 3s`), with the very from_state/to_state pair
+      # of the dropped light_changed. So both are claimed here as well, judged by the
+      # same `unintentional_change`, while the light still holds that off (its
+      # last_changed is the replayed state's — a later off or on is not this one).
+      # When the off was handled in time, the re-drive lights the light within 3 s,
+      # which cancels both replays. Whichever of the two fires first takes the slot
+      # and the other is dropped; either way the same check runs. A deliberate off
+      # fails the test and falls through to the pipeline, which syncs it, as before.
+      # Costs ~3 s of dark compared to an off caught live. Bounded: one replay per
+      # off, and the re-drive's own offs bring their own triggers.
+      #
       # This is safe where the 2026-07-22 re-assert loop was not, for the same two
       # reasons Scenario A's defend loop was (see the foreign-change table in
       # CLAUDE.md): each pass re-reads the LIVE switch and drives the light to it — so
@@ -916,11 +971,17 @@ action:
       # ─────────────────────────────────────────────────────────────────────────
       - conditions:
           - condition: trigger
-            id: "light_changed"
+            id: ["light_changed", "light_low", "light_ct"]
           - condition: template
+            # light_low / light_ct: only the replay of an on→off whose off the light
+            # still holds (see "Replayed off" above).
             value_template: >-
               {{ unintentional_change
                  and trigger.to_state.state == 'off'
+                 and (trigger.id == 'light_changed'
+                      or (trigger.from_state.state == 'on'
+                          and states[target_light_id].last_changed
+                                == trigger.to_state.last_changed))
                  and is_state(grenton_switch_id, 'on') }}
         sequence:
           - repeat:
@@ -998,12 +1059,25 @@ action:
       # change, exactly like the spurious-off loop. A deliberate turn-on never matches
       # here: every service call brings a new context, so only a report inside the
       # off's own 5 s window can carry it.
+      #
+      # Also claims the 3 s replay of that ON by light_low / light_ct (2026-12-05),
+      # exactly as the spurious-off branch does for an off: an ON whose own
+      # light_changed was dropped while another run held the slot (e.g. Scenario A's
+      # save wait) would otherwise reach the pipeline through light_low and turn the
+      # switch ON. Only while the light still holds that ON, and only when the
+      # replay's pair is that off→on — a turn-on whose brightness changes again
+      # within the 3 s (the ramp) replays an on→on and is not caught.
       # ─────────────────────────────────────────────────────────────────────────
       - conditions:
           - condition: trigger
-            id: "light_changed"
+            id: ["light_changed", "light_low", "light_ct"]
           - condition: template
-            value_template: "{{ off_reverted and is_state(grenton_switch_id, 'off') }}"
+            value_template: >-
+              {{ off_reverted
+                 and (trigger.id == 'light_changed'
+                      or states[target_light_id].last_changed
+                           == trigger.to_state.last_changed)
+                 and is_state(grenton_switch_id, 'off') }}
         sequence:
           - repeat:
               sequence:
@@ -1065,7 +1139,8 @@ action:
       # A device-originated `light_changed` to OFF while the switch is ON is claimed by
       # the spurious-firmware-off branch above (first match wins) and never reaches
       # here, nor does an OFF reverted with the switch OFF (the reverted-off branch);
-      # every other light_changed does.
+      # every other light_changed does. Nor do the 3 s light_low replays of those
+      # same changes (see the spurious-off branch, "Replayed off").
       #
       # `grenton_recovered` (the switch back from unavailable) joins here on
       # restore_previous instances (2026-11-25). Since integration 0.5.0 a Grenton
