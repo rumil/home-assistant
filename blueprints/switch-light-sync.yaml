@@ -304,13 +304,16 @@ blueprint:
         the switch follows it. Turn on only for bulbs that switch themselves off
         right after an Adaptive Lighting colour change (TS0502B on Zigbee2MQTT). An
         off then counts as the device, and the light is switched back on while the
-        Grenton switch is ON, when the light first reported Adaptive Lighting's
-        change and then went off, both in Adaptive Lighting's context. Home Assistant
-        files a state change under the most recent command sent to the light, so an
-        off by an automation or the app that is followed within a fraction of a second
-        by an Adaptive Lighting adapt is also filed under Adaptive Lighting. Requiring
-        the light to have answered Adaptive Lighting first keeps that off deliberate.
-        Leave this off on lights without the fault.
+        Grenton switch is ON, when the off arrived in Adaptive Lighting's context and
+        either the light first reported Adaptive Lighting's change in that context
+        (Zigbee2MQTT groups do) or the off came at least 0.6 s after Adaptive
+        Lighting's command (a lone bulb, which reports nothing before it drops; the
+        drop lands at the end of the transition). Home Assistant files a state change
+        under the most recent command sent to the light, so an off by an automation
+        or the app that is followed within a fraction of a second by an Adaptive
+        Lighting adapt is also filed under Adaptive Lighting; its report trails the
+        adapt by less than one round trip, so it stays deliberate. Leave this off on
+        lights without the fault.
       default: false
       selector:
         boolean: {}
@@ -358,6 +361,14 @@ variables:
   # exactly this substring). The marker is in the context's ID; its parent_id is
   # whoever called AL (an automation, a user) and carries no marker.
   al_context_marker: ":al:"
+  # How long after AL's command (the time encoded in its context ID) an OFF in that
+  # context must arrive to count as the TS0502B's post-adapt drop when the light did
+  # not first report an ON in that context — clause 2 of `unintentional_change`.
+  # Drops land at the end of AL's transition: 0.7–2.1 s (5 group drops, 2026-12-05),
+  # 1.85 s (lone spot, 2026-12-09). A deliberate off that AL re-stamps was commanded
+  # BEFORE AL's call, so its report trails AL's by less than one round trip: 0.25 s
+  # (bathroom_led 2026-12-05), commanded states 0.12–0.53 s.
+  al_drop_min_ms: 600
   # Crockford base32, the alphabet of a ULID. A context ID is a ULID whose first 10
   # characters encode the millisecond it was created; decoded below to tell a
   # context HA minted for a device report from one a service call brought along.
@@ -392,8 +403,9 @@ variables:
   #      17:25:39). Such calls are deliberate and now sync to the switch like any
   #      other off.
   #
-  #   2. (only with al_off_is_device) ON → OFF where BOTH states carry the same AL
-  #      context and no user → the device. A firmware self-off landing within 5 s of
+  #   2. (only with al_off_is_device) ON → OFF, the OFF in an AL context with no user,
+  #      and EITHER the ON carries that same AL context OR the OFF arrived
+  #      ≥ al_drop_min_ms after AL's command → the device. A firmware self-off landing within 5 s of
   #      an AL adapt inherits AL's context (with the calling automation as
   #      parent_id). AL never turns a light off, so an off in its context is never
   #      AL's decision. Diagnosed 2026-09-28 (hall_track, trace ab9beeee): the
@@ -419,6 +431,18 @@ variables:
   #      from_state. Residual: AL adapts twice around a deliberate off and the light
   #      answers the first adapt only after the second was sent — the answer then
   #      carries the second adapt's context and the off reads as the device.
+  #
+  #      Why the timing alternative (2026-12-09): that intermediate ON is Z2M's
+  #      optimistic GROUP publish on AL's command, not the fixture answering. A lone
+  #      TS0502B (living_room_track_spot_dining_table, out of its group since
+  #      2026-12-04) gets no such publish: AL's periodic adapt 16:28:41.845Z
+  #      (`…:al:JVQW:ntrv:NK`, no parent), the spot's OFF 1.85 s later with nothing
+  #      in between (Z2M log: only the OFF, brightness 254), from_state still the
+  #      17:27:03 turn-on → read as deliberate, switch synced off, store {"state":
+  #      "off"}. A deliberate off filed under AL was commanded before AL's call, so
+  #      it trails AL by less than one round trip (bathroom: 0.25 s); a drop trails
+  #      it by AL's transition (0.7–2.1 s). Residual: a deliberate off whose report
+  #      takes > al_drop_min_ms AND an AL adapt sent inside that window → re-lit.
   #      Opt-in because the fault is the TS0502B's: other lights gain nothing from
   #      the clause and keep only its risk. The live-state copies of this clause
   #      (both repeat loops, `yielded`, the missed self-off step) have no from_state
@@ -451,7 +475,9 @@ variables:
         and ((s.last_updated.timestamp() * 1000) | int - ns.t) | abs <= 1)
        or (al_off_is_device and s.state == 'off' and c.user_id is none
            and al_context_marker in c.id
-           and f is not none and f.state == 'on' and f.context.id == c.id)
+           and f is not none and f.state == 'on'
+           and (f.context.id == c.id
+                or (s.last_updated.timestamp() * 1000) | int - ns.t >= al_drop_min_ms))
        or (s.state == 'off' and f is not none and f.state == 'on'
            and f.context.id == c.id
            and (f.last_changed.timestamp() * 1000) | int >= ns.t) }}
@@ -958,7 +984,8 @@ action:
       # and re-lit). When the drop lands within ~5 s of an AL command it inherits
       # AL's context instead — that case reached the pipeline until 2026-09-28 and was
       # persisted as the light's real state (claimed only with al_off_is_device, and
-      # only after the light answered AL in that context — see clause 2); within
+      # only after the light answered AL in that context or ≥ al_drop_min_ms after
+      # AL's command — see clause 2); within
       # ~5 s of whatever turned the light on, it inherits that turn-on's context (clause 3 of the definition).
       #
       # Left to the pipeline/catch-all this off is taken for the light's own state:
@@ -1266,8 +1293,8 @@ action:
                   # Neither user_id nor parent_id is enough: a Grenton wall-switch press
                   # reaches the light through Scenario A with user_id null, and a voice
                   # satellite's or HomeKit's call has neither. Only a context HA minted
-                  # for the report itself (or, opt-in, an off after the light answered AL in
-                  # AL's context, or an off in the
+                  # for the report itself (or, opt-in, an off in AL's context after the
+                  # light answered AL in it or ≥ al_drop_min_ms after AL's command, or an off in the
                   # same context that turned the light on) separates a
                   # device-originated report from every path HA itself can take. On
                   # this path that also keeps a voice turn-on that lands at the boot
