@@ -294,6 +294,13 @@ blueprint:
         glow a re-powered bulb may keep while reporting OFF (it ignores a plain OFF
         then); the restore after a power cut clears that itself, with an ON at the
         boot level before its OFF. An on meanwhile cancels it.
+        (3) 20 s, 60 s, 2 min and 5 min after a Grenton CLU restart is detected (see
+        the CLU last-boot sensor below), while both the light and the switch are OFF,
+        the light is sent one ON at the boot level (the threshold above, no
+        transition) and an OFF 1 s later. A CLU restart can re-power the fixtures,
+        which may then glow while reporting OFF, and may rejoin the network late; the
+        ON then OFF clears that glow. A wall press or another change to the light
+        during that second wins. Needs a boot threshold above 0.
       default: false
       selector:
         boolean: {}
@@ -686,6 +693,35 @@ trigger:
     for: "00:02:00"
     id: "light_off_held"
 
+  # A Grenton CLU restart was detected (restart_detected_at on the CLU's last-boot
+  # sensor changed) and 20 s / 60 s / 2 min / 5 min have passed. Feeds only the
+  # boot-glow flush at the top of the action (reassert_after_turn_on); no branch below
+  # claims it. A CLU restart power-cycles the track fixtures, which may come back
+  # glowing at the boot level while reporting OFF and rejoin the mesh late
+  # (living_room_track_spot_dining_table 2026-12-09: ~39 s after detection), so the
+  # flush is sent several times, blind. A later restart resets every timer. HA start
+  # and an integration reload set the attribute to null; the flush ignores that.
+  - platform: state
+    entity_id: !input clu_boot_sensor
+    attribute: restart_detected_at
+    for: "00:00:20"
+    id: "clu_restart_flush"
+  - platform: state
+    entity_id: !input clu_boot_sensor
+    attribute: restart_detected_at
+    for: "00:01:00"
+    id: "clu_restart_flush"
+  - platform: state
+    entity_id: !input clu_boot_sensor
+    attribute: restart_detected_at
+    for: "00:02:00"
+    id: "clu_restart_flush"
+  - platform: state
+    entity_id: !input clu_boot_sensor
+    attribute: restart_detected_at
+    for: "00:05:00"
+    id: "clu_restart_flush"
+
   - platform: homeassistant
     event: start
     id: "ha_start"
@@ -791,6 +827,136 @@ action:
           - service: light.turn_off
             target:
               entity_id: !input target_light
+      # ── Boot-glow flush after a CLU restart (clu_restart_flush, same opt-in,
+      # 2026-12-09) ─────────────────────────────────────────────────────────────
+      # A CLU restart cuts and restores power to the track fixtures. A re-powered
+      # TS0502B can come up glowing at its boot level while REPORTING OFF, and only a
+      # commanded ON followed by an OFF clears it (see the boot-glow off in the
+      # pipeline). Nothing else catches that case: the light reads OFF, so the
+      # bare restore after grenton_recovered finds it at its target and commands
+      # nothing; the boot-glow off needs the light to read ON; light_off_held needs a
+      # transition to off; and the fixture's late OFF report changes no state in HA.
+      # 2026-12-09 19:40:18 (CLU restart, detected 19:40:27.6):
+      # living_room_track_spot_dining_table reported nothing at power-up, first
+      # reported at 19:41:06 (OFF, brightness 3) while glowing, and the light read OFF
+      # throughout. The bare restore (trace fe83791c) sent nothing. Groups get
+      # through only when a fixture self-reports ON first (2026-11-24 and 2026-11-28
+      # they did not).
+      #
+      # So, 20 s / 60 s / 2 min / 5 min after a detected restart, with the light AND
+      # the switch OFF (the target is off; a target of ON is left alone), send blind
+      # what clears the glow: ON at the boot level with no transition, 1 s, then a
+      # plain OFF. The light's state cannot tell whether a fixture glows, and a fixture
+      # may rejoin the mesh late, hence several passes. A fixture that is really dark
+      # lights at the boot level for ~1 s; a glowing one does not change and then
+      # goes dark. On an Adaptive Lighting light that reads OFF, AL's intercept would
+      # raise the ON to its own brightness, so the light is marked manual first; the
+      # OFF clears the mark (AL resets manual control on every light.turn_off).
+      #
+      # The switch wins: a wall press during the 1 s ends the wait. If the switch is
+      # then ON, no OFF is sent: the light is turned on bare and handed back to AL
+      # (marked manual and reading ON at the boot level, it would otherwise stay at
+      # that level). The check is repeated after the OFF, for a press in the gap. A
+      # change of the light by anyone else during the 1 s (the app, another
+      # automation, a voice satellite) also wins: no OFF, and AL is released if the
+      # light is on. That test is the assert loop's foreign test on the live state,
+      # restricted to states written after this run started — keep in lockstep with
+      # `yielded`.
+      #
+      # This run's own ON and OFF never reach the branches below: their
+      # light_changed land while this run holds the mode:single slot and are dropped,
+      # and light_on_held cannot fire because the ON lasts 1 s. light_low / light_ct
+      # replay the ON → OFF 3 s later; the spurious-off branch needs the switch ON and
+      # declines, the pipeline observes OFF/OFF and saves {"state":"off"}.
+      # light_off_held then sends its bare OFFs, which do nothing. The run holds the
+      # slot ~1.1 s. A pass that arrives while another run holds the slot is dropped
+      # (failed_single); four passes over 5 minutes make losing all of them unlikely
+      # but possible. A fixture that rejoins after the last pass keeps glowing.
+      - conditions:
+          - condition: trigger
+            id: "clu_restart_flush"
+          - condition: template
+            value_template: >-
+              {{ reassert_after_turn_on
+                 and recovery_brightness_threshold | int > 0
+                 and trigger.to_state is not none
+                 and trigger.to_state.attributes.get('restart_detected_at') is not none
+                 and is_state(target_light_id, 'off')
+                 and is_state(grenton_switch_id, 'off') }}
+        sequence:
+          - if:
+              - condition: template
+                value_template: "{{ has_al }}"
+            then:
+              - service: adaptive_lighting.set_manual_control
+                target:
+                  # Templated (not !input) — see the AL release at the end of the
+                  # pipeline.
+                  entity_id: "{{ adaptive_lighting_switch_id }}"
+                data:
+                  lights: ["{{ target_light_id }}"]
+                  manual_control: true
+          - service: light.turn_on
+            target:
+              entity_id: !input target_light
+            data:
+              brightness: "{{ recovery_brightness_threshold | int }}"
+              transition: 0
+          # 1 s for the ON to land, cut short by a wall press.
+          - wait_for_trigger:
+              - platform: state
+                entity_id: !input grenton_switch
+                not_from:
+                  - unknown
+                  - unavailable
+                not_to:
+                  - unknown
+                  - unavailable
+            timeout: "00:00:01"
+          # Someone else changed the light after this run started (the run's own
+          # echo carries this run's context; a device report carries a context HA
+          # minted for it).
+          - variables:
+              flush_foreign: >-
+                {% set s = states[target_light_id] %}
+                {% set c = s.context %}
+                {% set ns = namespace(t=0) %}
+                {%- for ch in c.id[:10] | upper %}{% set ns.t = ns.t * 32 + ulid_alphabet.find(ch) %}{% endfor %}
+                {{ s.last_updated.timestamp() > run_started | float and
+                   c.id != context.id and c.parent_id != context.id and
+                   not (c.user_id is none and
+                        ((c.parent_id is none and
+                          ((s.last_updated.timestamp() * 1000) | int - ns.t) | abs <= 1) or
+                         (al_off_is_device and is_state(target_light_id, 'off') and
+                          al_context_marker in c.id))) }}
+          - if:
+              - condition: template
+                value_template: "{{ not is_state(grenton_switch_id, 'on') and not flush_foreign }}"
+            then:
+              - service: light.turn_off
+                target:
+                  entity_id: !input target_light
+          # The switch was turned ON during this run (it was OFF at its start): the
+          # press is the intent. Bare turn_on, then hand the light back to AL.
+          - if:
+              - condition: template
+                value_template: "{{ is_state(grenton_switch_id, 'on') }}"
+            then:
+              - service: light.turn_on
+                target:
+                  entity_id: !input target_light
+          - if:
+              - condition: template
+                value_template: >-
+                  {{ has_al and (is_state(grenton_switch_id, 'on')
+                                 or (flush_foreign and is_state(target_light_id, 'on'))) }}
+            then:
+              - service: adaptive_lighting.set_manual_control
+                target:
+                  entity_id: "{{ adaptive_lighting_switch_id }}"
+                data:
+                  lights: ["{{ target_light_id }}"]
+                  manual_control: false
 
   - choose:
       # ─────────────────────────────────────────────────────────────────────────
