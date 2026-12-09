@@ -61,6 +61,11 @@ blueprint:
     until Zigbee actually delivers commands, even if Zigbee2MQTT starts minutes after
     Home Assistant behind stale retained MQTT state. It primes only when the restore
     ends ON, so a restore to OFF brings no bright flash at night.
+    For fixtures that keep their state through a power cut (Tuya "do not disturb"),
+    an optional mode leaves the light alone after a Grenton CLU restart: only the
+    switch is put back, a low ON the fixtures report by themselves while powering
+    up is ignored, and the light is driven to the switch only if the two still
+    disagree 20 s or more after the restart.
   domain: automation
   source_url: https://raw.githubusercontent.com/rumil/home-assistant/refs/heads/main/blueprints/switch-light-sync.yaml
   input:
@@ -294,13 +299,42 @@ blueprint:
         glow a re-powered bulb may keep while reporting OFF (it ignores a plain OFF
         then); the restore after a power cut clears that itself, with an ON at the
         boot level before its OFF. An on meanwhile cancels it.
-        (3) 20 s, 60 s, 2 min and 5 min after a Grenton CLU restart is detected (see
-        the CLU last-boot sensor below), while both the light and the switch are OFF,
-        the light is sent one ON at the boot level (the threshold above, no
-        transition) and an OFF 1 s later. A CLU restart can re-power the fixtures,
-        which may then glow while reporting OFF, and may rejoin the network late; the
-        ON then OFF clears that glow. A wall press or another change to the light
-        during that second wins. Needs a boot threshold above 0.
+      default: false
+      selector:
+        boolean: {}
+    fixtures_keep_state:
+      name: Fixtures keep their state through a power cut (optional)
+      description: >
+        Off keeps the previous behaviour. Turn on only when every fixture of the light
+        comes back from a power cut in the state it had before, e.g. Tuya TS0502B with
+        "do not disturb" enabled on each fixture (it must be set per fixture; setting
+        it on a Zigbee2MQTT group does not reach them). Commands sent to these fixtures
+        in the first seconds after power returns can leave them glowing while they
+        report OFF, so when on:
+        (1) a low ON (at or below the boot threshold) reported by the light itself,
+        with no command behind it, is ignored: no restore, no brightness lift, no
+        switch sync, no save. Re-powered fixtures report one for a few seconds while
+        they stay dark;
+        (2) after a detected Grenton CLU restart (see the CLU last-boot sensor) the
+        light is not commanded; only the switch is put back to the saved state;
+        (3) 20 s, 60 s, 2 min and 5 min after the restart, if the light and the switch
+        disagree, the light is driven to the switch (plain on or off).
+        Needs "Restore previous state" with a state store and a boot threshold above 0.
+      default: false
+      selector:
+        boolean: {}
+    clu_restart_flush:
+      name: Boot-glow flush after a CLU restart (optional)
+      description: >
+        Off keeps the light alone. For fixtures that come back from a power cut lit at
+        a low level and may then keep glowing while reporting OFF. When on, 20 s, 60 s,
+        2 min and 5 min after a Grenton CLU restart is detected (see the CLU last-boot
+        sensor), while both the light and the switch are OFF, the light is sent one ON
+        at the boot level (the threshold above, no transition) and an OFF 1 s later;
+        the ON then OFF clears that glow. Every pass is a short visible blink on
+        fixtures that were dark. A wall press or another change to the light during
+        that second wins. Needs a boot threshold above 0. Not needed with "Fixtures
+        keep their state through a power cut".
       default: false
       selector:
         boolean: {}
@@ -355,6 +389,8 @@ variables:
   settle_time: !input settle_time
   quiet_recovery: !input quiet_recovery
   reassert_after_turn_on: !input reassert_after_turn_on
+  fixtures_keep_state: !input fixtures_keep_state
+  clu_restart_flush: !input clu_restart_flush
   al_off_is_device: !input al_off_is_device
   # Whether a persistent state store is configured.
   has_store: "{{ state_store_id not in ['', 'unknown', 'unavailable', none] }}"
@@ -695,8 +731,8 @@ trigger:
 
   # A Grenton CLU restart was detected (restart_detected_at on the CLU's last-boot
   # sensor changed) and 20 s / 60 s / 2 min / 5 min have passed. Feeds only the
-  # boot-glow flush at the top of the action (reassert_after_turn_on); no branch below
-  # claims it. A CLU restart power-cycles the track fixtures, which may come back
+  # boot-glow flush (clu_restart_flush) and the post-restart reconcile
+  # (fixtures_keep_state) at the top of the action; no branch below claims it. A CLU restart power-cycles the track fixtures, which may come back
   # glowing at the boot level while reporting OFF and rejoin the mesh late
   # (living_room_track_spot_dining_table 2026-12-09: ~39 s after detection), so the
   # flush is sent several times, blind. A later restart resets every timer. HA start
@@ -827,8 +863,13 @@ action:
           - service: light.turn_off
             target:
               entity_id: !input target_light
-      # ── Boot-glow flush after a CLU restart (clu_restart_flush, same opt-in,
-      # 2026-12-09) ─────────────────────────────────────────────────────────────
+      # ── Boot-glow flush after a CLU restart (trigger clu_restart_flush, opt-in
+      # via the clu_restart_flush input, 2026-12-09) ───────────────────────────
+      # Off on every live instance since the fixtures got Tuya do_not_disturb
+      # (fixtures_keep_state, below): every pass blinked rooms that were dark —
+      # 2026-12-09 20:00, 5–6 full blinks in the living room plus single fixtures,
+      # and 3–4 toggles per pass in the bedroom, which never glowed. Kept for
+      # fixtures that come back lit from a power cut.
       # A CLU restart cuts and restores power to the track fixtures. A re-powered
       # TS0502B can come up glowing at its boot level while REPORTING OFF, and only a
       # commanded ON followed by an OFF clears it (see the boot-glow off in the
@@ -877,7 +918,7 @@ action:
             id: "clu_restart_flush"
           - condition: template
             value_template: >-
-              {{ reassert_after_turn_on
+              {{ clu_restart_flush
                  and recovery_brightness_threshold | int > 0
                  and trigger.to_state is not none
                  and trigger.to_state.attributes.get('restart_detected_at') is not none
@@ -957,6 +998,47 @@ action:
                 data:
                   lights: ["{{ target_light_id }}"]
                   manual_control: false
+      # ── Reconcile after a CLU restart (fixtures_keep_state, 2026-12-09) ────────
+      # With fixtures that keep their state through a power cut, the pipeline
+      # leaves the light alone after a CLU restart (see "Fixtures keep their state"
+      # there): it only puts the switch back, and ignores the low ON a fixture reports
+      # by itself while it powers up. 2026-12-09 20:25 (do_not_disturb on, every
+      # living-room automation disabled): the room stayed dark with no blink and no
+      # glow, the spot came back ON at its level; living_room_track_linear_4 reported
+      # ON at brightness 1 for ~18 s (the group read ON at 3) and then OFF by itself.
+      # 20:18, same fixtures with the automations on: that report started a self-boot
+      # restore whose ON 5 → OFF ~6 s after power-up left fixtures glowing, until a
+      # second ON → OFF ~25 s later cleared it. So the fixtures are not commanded in
+      # the first seconds; this is the safety net for a report that sticks (or a
+      # light that really disagrees): 20 s / 60 s / 2 min / 5 min after the restart,
+      # if the light and the switch still disagree, drive the light to the switch,
+      # plain on/off, like Scenario A. Agreeing (the normal case), it sends nothing.
+      # The light's echo starts an ordinary run that syncs and saves. Mutually
+      # exclusive with the flush above (that one needs both OFF).
+      - conditions:
+          - condition: trigger
+            id: "clu_restart_flush"
+          - condition: template
+            value_template: >-
+              {{ fixtures_keep_state
+                 and trigger.to_state is not none
+                 and trigger.to_state.attributes.get('restart_detected_at') is not none
+                 and states(target_light_id) in ['on', 'off']
+                 and states(grenton_switch_id) in ['on', 'off']
+                 and states(target_light_id) != states(grenton_switch_id) }}
+        sequence:
+          - if:
+              - condition: state
+                entity_id: !input grenton_switch
+                state: "on"
+            then:
+              - service: light.turn_on
+                target:
+                  entity_id: !input target_light
+            else:
+              - service: light.turn_off
+                target:
+                  entity_id: !input target_light
 
   - choose:
       # ─────────────────────────────────────────────────────────────────────────
@@ -1523,6 +1605,51 @@ action:
                   # here once switched off lights users had just turned on.
                   needs_wake: >-
                     {{ intent == 'observe' and dropped_into_boot and device_originated }}
+              # ── Fixtures keep their state (fixtures_keep_state, 2026-12-09) ────
+              # For fixtures that come back from a power cut in their previous state
+              # (TS0502B with Tuya do_not_disturb). Commands in the first seconds after
+              # power returns are what leaves them glowing (see the reconcile at the top
+              # of the action), so this path never commands the light for a CLU restart
+              # or for a fixture's own power-up report:
+              #  - grenton_recovered after a detected restart (clu_restarted), or showing
+              #    a boot glow: put the switch back to the saved state (restart only —
+              #    after an outage the switch's value is real) and stop. No light
+              #    command, no save.
+              #  - a low ON the light reported by itself (device_originated, at the boot
+              #    level): with these fixtures it is never a real boot — they come back
+              #    in their old state. Re-powered fixtures report it for a few seconds
+              #    while dark (living_room_track_linear_4, brightness 1, ~18 s, 2026-12-09
+              #    20:25), and it can arrive BEFORE the restart is detected (20:25:03 vs
+              #    20:25:04.5), so no time window is used. Stop: no restore, no wake, no
+              #    switch sync, no save. The fixture's own OFF report later is an
+              #    ordinary observe run; a report that sticks is fixed by the reconcile.
+              - if:
+                  - condition: template
+                    value_template: >-
+                      {{ fixtures_keep_state
+                         and ((trigger.id == 'grenton_recovered' and (clu_restarted or boot_glow))
+                              or (trigger.id in ['light_changed', 'light_low']
+                                  and device_originated and at_boot_level)) }}
+                then:
+                  - if:
+                      - condition: template
+                        value_template: >-
+                          {{ clu_restarted and saved.get('state') in ['on', 'off']
+                             and states(grenton_switch_id) in ['on', 'off']
+                             and states(grenton_switch_id) != saved.get('state') }}
+                    then:
+                      - if:
+                          - condition: template
+                            value_template: "{{ saved.get('state') == 'on' }}"
+                        then:
+                          - service: switch.turn_on
+                            target:
+                              entity_id: !input grenton_switch
+                        else:
+                          - service: switch.turn_off
+                            target:
+                              entity_id: !input grenton_switch
+                  - stop: "Fixtures keep their state: the light is left alone"
               # ── Target ───────────────────────────────────────────────────────
               - variables:
                   # restore → the snapshot (which MAY legitimately be 'off'; there is no
