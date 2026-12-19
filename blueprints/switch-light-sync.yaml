@@ -2444,11 +2444,35 @@ action:
               # override. set_manual_control:false re-adapts immediately in current AL;
               # if a future version defers it to the next cycle, follow with
               # adaptive_lighting.apply.
+              #
+              # Also on an observe run of an off → on that nothing in HA asked for
+              # (device_originated: a context HA minted for the report; on an ON only
+              # clause 1 of `unintentional_change` applies) — 2026-12-20. With
+              # take_over_control and detect_non_ha_changes: false, AL marks brightness
+              # and colour manual on EVERY off → on whose context is not that of the last
+              # light.turn_on it saw (`_respond_to_off_to_on_event`). A command confirmed
+              # more than 5 s after it was sent gets a minted context and so is taken
+              # for an external turn-on. 2026-12-19 19:15: the spurious-off re-drive of
+              # the lone dining-table spot stalled in the mesh (route errors, a 10 s ZCL
+              # timeout), the spot reported ON 6.9 s after the last turn_on (trace
+              # f3f0234d), and AL left it at 255 / 2320 K for 5 h while the room dimmed.
+              # Groups are rarely hit (Z2M publishes a group's ON at once, in our
+              # context), but a fixture's late report or a DND fixture coming back ON
+              # is the same case. On→off resets AL's manual control, so a flag present
+              # after an off → on was set by this turn-on and no deliberate change is
+              # cleared; a turn-on from the HA app carries user_id and never matches.
+              # A boot-level ON never gets here (self-boot restore, or the
+              # fixtures_keep_state stop).
               - if:
                   - condition: template
                     value_template: >-
-                      {{ has_al and ((intent == 'restore' and not bare_restore) or needs_wake)
-                         and is_state(target_light_id, 'on') }}
+                      {{ has_al and is_state(target_light_id, 'on')
+                         and ((intent == 'restore' and not bare_restore) or needs_wake
+                              or (intent == 'observe'
+                                  and trigger.id in ['light_changed', 'light_low']
+                                  and trigger.from_state.state == 'off'
+                                  and trigger.to_state.state == 'on'
+                                  and device_originated)) }}
                 then:
                   - delay: "00:00:01"
                   - service: adaptive_lighting.set_manual_control
