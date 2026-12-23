@@ -22,7 +22,7 @@ Used by 12 automations: 5 **managed** (`hall`, `bedroom`, `living_room`, `office
   ```bash
   ruby -ryaml -e 'YAML.add_domain_type("","input"){|t,v| {"input"=>v}}; YAML.load_file("blueprints/switch-light-sync.yaml"); puts "OK"'
   ```
-- Behaviour: test on the real engine, not by reading. `uv pip install pytest-homeassistant-custom-component` in a throwaway venv gives a full HA core; mock `LightEntity`/`SwitchEntity` classes keep the real context handling (use `entity.async_set_context` to imitate AL). Real time, not a frozen clock: contexts carry their creation time. Give each process its own blueprint file name; the test config directory is shared. The 2026-12-23 rewrite was checked this way with 51 scenarios.
+- Behaviour: test on the real engine, not by reading. `uv pip install pytest-homeassistant-custom-component` in a throwaway venv gives a full HA core; mock `LightEntity`/`SwitchEntity` classes keep the real context handling (use `entity.async_set_context` to imitate AL). Real time, not a frozen clock: contexts carry their creation time. Give each process its own blueprint file name; the test config directory is shared. The 2026-12-23 rewrite was checked this way with 52 scenarios.
 - Jinja against live state: `ha_eval_template`.
 
 ## How the blueprint works (rewritten 2026-12-23)
@@ -37,7 +37,7 @@ The variable **`event`** is the verdict. Read it first in a trace:
 
 | `event` | When | What happens |
 |---|---|---|
-| `press` | the switch contradicts the intent and it is not our sync's echo; or `outage_press`; or still contradicting after 2 s (`grenton_held`) | save, command the light at once, even if it already seems right |
+| `press` | the switch contradicts the intent and it is not our sync's echo; or `outage_press`; or a change newer than `at` still contradicting after 2 s (`grenton_held`; an older one only means our sync has not reached the switch yet, ~0.7 s) | save, command the light at once, even if it already seems right |
 | `light_command` | the light changed in a context newer than `at`; or a minted OFF more than 30 s after the last intent; or an OFF in AL's context < 600 ms after AL's command (a deliberate OFF AL overtook) | save, sync the switch |
 | `self_off` | OFF in an old command's or AL's context while the intent is ON | `turn_on transition: 0` |
 | `late_on` | ON in an old/AL context, or minted within 30 s of the intent, while the intent is OFF | 1 s, then OFF |

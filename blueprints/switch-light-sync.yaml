@@ -251,7 +251,9 @@ variables:
                  and trigger.from_state.context.id != c) %}ignore
       {%- else %}press{% endif %}
     {%- elif tid == 'grenton_held' %}
+      {#- Changed before the intent: our sync is still on its way to the switch. #}
       {{- 'press' if states(switch_id) in ['on', 'off'] and states(switch_id) != intent
+                     and as_timestamp(states[switch_id].last_changed) * 1000 > at
           else 'ignore' }}
     {%- elif tid == 'grenton_recovered' %}
       {{- 'press' if outage_press else 'restore_switch' }}
