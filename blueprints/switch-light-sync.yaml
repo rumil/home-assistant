@@ -1,73 +1,27 @@
 blueprint:
   name: Two-way synchronization Grenton - Light
   description: >
-    Keeps the Grenton virtual switch in full synchronization with any light entity
-    (loop and restart resistant). By default the light entity is the source of truth
-    on restarts and power outages. Normal user actions from either side are synced
-    bidirectionally. Optionally restores a saved snapshot (configurable attributes)
-    on power-outage recovery, persisted to an input_text helper so it survives a
-    Home Assistant restart. For bulbs that drop out for one on-cycle after their
-    Zigbee link is re-established, the recovery path first "primes" the light and
-    re-drives it until it holds, so that fragile cycle is spent automatically
-    instead of ambushing the next turn-on. The same path also catches a "self-boot"
-    — a bulb that powers itself up at its firmware boot level with no user or
-    automation behind it — and restores the saved state instead of leaving it lit.
-    A restore that switches off a light glowing at that boot level first sends one ON
-    at the same level: after re-powering, these bulbs can ignore a plain OFF and keep
-    glowing for good while reporting OFF, and an ON followed by an OFF clears it.
-    A light that switches itself OFF while the switch is still ON (a known firmware
-    fault) is re-driven to the switch with no transition, so it returns immediately,
-    instead of being synced off. "Switched itself off" means no service call is
-    behind the off: Home Assistant created the state's context at the moment of the
-    report. Every deliberate off arrives in its caller's context and is synced to the
-    switch, including callers that carry no user and no parent (Assist voice
-    satellites, HomeKit Bridge, time-triggered automations). An off in the same
-    context that just turned the light on still counts as the device (one command
-    cannot mean both). Optionally (for bulbs that drop after an Adaptive Lighting
-    colour change), so does an off that follows the light's own acknowledgement of an
-    Adaptive Lighting command in that command's context. The mirror
-    image is handled too: a light that turns itself back ON in the very context that
-    just switched it off (a late fixture report) while the switch is OFF is switched off
-    again instead of turning the switch on. A self-off or such a late ON that lands
-    while another run of this automation is still deciding is caught the same way
-    instead of being synced to the switch; if the run that held it was doing
-    something else, it is caught 3 s later, when the light's brightness and colour
-    reports repeat the change, and the light is then re-driven to the switch. When
-    the Grenton switch only echoes this automation's own sync (it already shows what
-    the light shows), that run ends at once instead of saving again, so it does not
-    hide the self-off that often follows a turn-on. Because a fixture can also go dark
-    without the group ever reading OFF (a lost report, or only some fixtures dropping),
-    3 s after every Adaptive Lighting colour change the light is sent one bare turn-on
-    while the switch is ON: lit fixtures do not change, dark ones come back. Optionally
-    the same happens 5 s after every turn-on and at the end of a restore that ends ON,
-    for fixtures that drop right after being switched on, and a bare turn-off is sent
-    again 30 s and 2 min after every turn-off, for fixtures that missed it (a group's
-    OFF right after a command is the bridge's own assumption, not their answer).
-    When the Grenton switch comes back from unavailable, the integration's
-    restart_detected_at (Grenton ≥ 0.6.0) tells a controller restart from an outage.
-    After a restart the switch holds its boot default, so the saved on/off state is
-    restored (in full if the light shows its firmware boot glow) and the switch
-    follows it; without a state store the switch follows the light. After an outage
-    a wall press made meanwhile is honoured: the light is driven to the switch when
-    it has not changed itself since. Otherwise the switch follows the light.
-    On a plain Home Assistant restart the lights never lost power, so priming only
-    makes a Zigbee group flap; with an optional host-boot sensor the recovery path
-    primes on HA start only when the host itself has just booted. The restore waits
-    for the light to stop changing before judging the result (re-driving it if the
-    settled state is wrong) and syncs the Grenton switch to the restored target, never
-    to a momentary reading taken while the group is still flapping. Optional quiet
-    recovery (off by default) primes only after a host boot on every recovery path,
-    so a Zigbee2MQTT or HA restart never flashes the lights. After a host boot it waits
-    until Zigbee actually delivers commands, even if Zigbee2MQTT starts minutes after
-    Home Assistant behind stale retained MQTT state. It primes only when the restore
-    ends ON, so a restore to OFF brings no bright flash at night.
-    For fixtures that keep their state through a power cut (Tuya "do not disturb"),
-    an optional mode leaves the light alone after a Grenton CLU restart: only the
-    switch is put back, a low ON the fixtures report by themselves while powering
-    up is ignored, and the light is driven to the switch only if the two still
-    disagree 20 s or more after the restart.
+    Keeps a Grenton virtual switch and a light in sync, both ways.
+
+    Without a state store the light is the source of truth: a wall press drives the
+    light, and any change of the light is copied to the switch.
+
+    With "Restore previous state" and a state store, the automation remembers the
+    last INTENT (on or off, and when it was asked for) and judges every change
+    against it. A wall press, the app, voice or another automation sets a new
+    intent, at once. A report that belongs to an older command, or to no command at
+    all, does not: late reports are ignored or corrected, a fixture that switched
+    itself off is switched back on, and an ON that appears by itself around a power
+    cut or a Grenton CLU restart is switched off again. After a restart or an outage
+    the light and the switch go back to the intent.
+
+    Commands are always plain: light.turn_off never carries a transition and
+    light.turn_on never carries brightness 0 (both make TS0502B bulbs switch
+    themselves off later).
   domain: automation
   source_url: https://raw.githubusercontent.com/rumil/home-assistant/refs/heads/main/blueprints/switch-light-sync.yaml
+  homeassistant:
+    min_version: "2024.10.0"
   input:
     grenton_switch:
       name: Grenton Virtual Switch
@@ -84,131 +38,56 @@ blueprint:
     post_outage_behavior:
       name: Post-outage behavior
       description: >
-        What to do when the light recovers from an unavailable state (power outage),
-        or comes back on its own at its firmware boot level. "Light as source of
-        truth" preserves the original backward-compatible behavior. "Restore previous
-        state" additionally requires a state store helper below; without one it falls
-        back to light-as-source-of-truth.
+        "Light as source of truth" copies the light to the switch after an outage.
+        "Restore previous state" brings both back to the last intent; it needs the
+        state store below and without one falls back to the first option.
       default: light_source_of_truth
       selector:
         select:
           options:
             - label: "Light as source of truth (default)"
               value: light_source_of_truth
-            - label: "Restore previous state (saved snapshot)"
+            - label: "Restore previous state (last intent)"
               value: restore_previous
     state_store:
       name: State store (input_text helper)
       description: >
-        Only relevant when "Restore previous state" is selected. A dedicated
-        input_text helper (max length 255) used to persist the saved light state as
-        JSON so it survives a Home Assistant restart. Create one helper per
-        automation instance. Leave empty to disable persistence (no restore).
+        Only for "Restore previous state". A dedicated input_text helper (max length
+        255), one per automation, that keeps the last intent across restarts.
       default: ""
       selector:
         entity:
           domain: input_text
-    saved_attributes:
-      name: Attributes to save & restore
-      description: >
-        Only relevant when "Restore previous state" is selected. Which light
-        attributes to snapshot and restore. Attributes the light does not currently
-        expose are skipped automatically, so it is safe to list more than a given
-        light supports. Add custom entries for any attribute your light reports.
-      default:
-        - brightness
-        - color_temp_kelvin
-      selector:
-        select:
-          multiple: true
-          custom_value: true
-          options:
-            - brightness
-            - color_temp_kelvin
-            - rgb_color
-            - rgbw_color
-            - rgbww_color
-            - hs_color
-            - xy_color
-            - effect
-    recovery_brightness_threshold:
-      name: Recovery brightness threshold (0 = disabled)
-      description: >
-        Only relevant when "Restore previous state" is selected. If the light comes
-        back on at a brightness at or below this value (0–255 scale), it is treated
-        as a firmware boot rather than a user action. Use this for lights whose
-        firmware boots at 1 % (brightness ≈ 3). A restore that switches off a light
-        found at or below this level first turns it on at exactly this level, because
-        a re-powered bulb can ignore a plain OFF and keep glowing. Set to 0 to disable
-        boot detection, recovery priming and that ON entirely — the snapshot is still
-        restored when the light returns from unavailable, but a self-boot can no
-        longer be recognised.
-      default: 0
-      selector:
-        number:
-          min: 0
-          max: 25
-          step: 1
-    prime_brightness:
-      name: Recovery priming brightness
-      description: >
-        Only relevant when "Restore previous state" is selected and the recovery
-        threshold is above 0. Before the saved snapshot is applied, the light is
-        driven to this brightness and held until it stops dropping out, to
-        re-establish it on the mesh. It is also the level used to wake a bulb found
-        stuck at its boot level. Must stay comfortably ABOVE the recovery threshold,
-        or priming cannot be told apart from a firmware boot. Defaults to full rather
-        than something dim on purpose: these bulbs retain the last level they were
-        commanded to and light up at it on a plain turn-on, so whatever you set here
-        is also the level they will "remember" after a recovery that ends with the
-        light off. With quiet recovery on, that reason does not apply: priming then
-        runs only before a restore that ends ON, which sets its own level moments
-        later, so a dim value (e.g. 26, about 10 %) spares a full-brightness flash
-        before a dim restore. The level is not what makes priming work; a dim prime
-        spends the fragile cycle as well. This value is never written to the saved
-        snapshot.
-      default: 255
-      selector:
-        number:
-          min: 1
-          max: 255
-          step: 1
     adaptive_lighting_switch:
       name: Adaptive Lighting switch (optional)
       description: >
-        Optional. If this light is governed by an Adaptive Lighting (AL) instance,
-        select that instance's main switch here (e.g. switch.adaptive_lighting_main).
-        On a recovery, self-boot or brightness-wake the blueprint drives the light with
-        explicit brightness/colour (priming and the snapshot restore). With
-        take_over_control enabled, AL latches any such attributed turn_on as a manual
-        override and stops adapting the light until it is turned off and on again — so
-        a light left on after an outage stays frozen at the recovery values for hours.
-        When this switch is set, the blueprint clears AL's manual-control flag for this
-        light at the end of the recovery path, handing colour/brightness back to AL.
-        With quiet recovery it also marks the light as manually controlled just before
-        the boot-level ON that checks a restore to OFF, so AL cannot raise that ON to
-        its own brightness; the OFF that follows clears the mark.
-        The plain on/off sync (Scenario A) sends no attributes and never trips AL, so it
-        is unaffected. Leave empty if the light is not under AL.
+        Only for "Restore previous state". The main switch of the Adaptive Lighting
+        (AL) instance that governs this light. AL takes an ON it did not see
+        commanded (a late report, for one) for a manual override and stops adapting
+        the light; the automation then hands the light back to AL.
       default: ""
       selector:
         entity:
           domain: switch
           integration: adaptive_lighting
+    clu_boot_sensor:
+      name: Grenton CLU last-boot sensor
+      description: >
+        The "Last boot" sensor of the CLU that owns the switch (Grenton integration
+        0.6.0 or newer). Its restart_detected_at attribute tells a CLU restart (the
+        switch holds a boot default, so the intent is restored) from an outage (the
+        switch may hold a wall press made meanwhile, which is honoured).
+      default: sensor.grenton_clu_last_boot
+      selector:
+        entity:
+          domain: sensor
     host_boot_sensor:
       name: Host boot time sensor (optional)
       description: >
-        Optional. Only relevant when "Restore previous state" is selected and the
-        recovery threshold is above 0. A timestamp sensor holding when the HOST last
-        booted (e.g. System Monitor's "Last boot"). On a plain Home Assistant restart
-        the lights never lost power, so priming them is pointless and, on a Zigbee2MQTT
-        group, makes it flap on/off for seconds while member reports arrive out of
-        order. When this is set, priming on HA start runs only if the host booted
-        within the window below (a real power cycle); otherwise the snapshot is still
-        restored, just without priming. Priming after the light itself recovers from
-        unavailable, or after a self-boot, is unaffected. Leave empty to prime on
-        every HA start (previous behaviour). A sensor with no valid timestamp also
-        falls back to priming.
+        Only for "Restore previous state". A timestamp sensor with the last boot of
+        the HOST (e.g. System Monitor's "Last boot"). It tells a power cut from a
+        plain Home Assistant restart. After a power cut the recovery repeats its
+        first command until Zigbee really delivers it. Empty: no such wait.
       default: ""
       selector:
         entity:
@@ -217,9 +96,10 @@ blueprint:
     host_boot_window:
       name: Host boot window
       description: >
-        Only used with a host boot time sensor. HA start counts as a host boot (and
-        primes) when the host booted at most this long ago. With quiet recovery on,
-        this is also how long the recovery keeps waiting for Zigbee to answer.
+        How long after a host boot a Home Assistant start counts as a power cut, and
+        how long the recovery keeps waiting for Zigbee. If nothing answers in that
+        time it fires the event switch_light_sync_recovery_failed (data: light,
+        switch, waited_s).
       default: 10
       selector:
         number:
@@ -227,2326 +107,475 @@ blueprint:
           max: 120
           step: 1
           unit_of_measurement: min
-    settle_time:
-      name: Settle time
+    recovery_brightness_threshold:
+      name: Boot glow brightness (0 = disabled)
       description: >
-        Only relevant when "Restore previous state" is selected. After priming and
-        after each drive of the light to its target, wait until the light has
-        reported no on/off change for this long before judging the result (capped at
-        20 s per wait). A Zigbee2MQTT group can flap for many seconds as member
-        reports arrive out of order; judging it mid-flap gave up on a light that was
-        still moving. If the settled state is not the target, the light is driven
-        again (up to 5 attempts). 0 disables the wait. With quiet recovery on, the
-        recovery path waits for at least 6 s of no reports at all.
-      default: 3
+        Only after a host boot. A bulb that must end up dark first gets one ON at
+        this level (0–255 scale), then an OFF: a re-powered bulb can ignore a plain
+        OFF and keep glowing. The same ON proves that Zigbee delivers. 0 turns the
+        whole host-boot procedure off.
+      default: 0
       selector:
         number:
           min: 0
-          max: 15
+          max: 25
           step: 1
-          unit_of_measurement: s
-    quiet_recovery:
-      name: Quiet recovery (optional)
+    prime_brightness:
+      name: First brightness after a host boot
       description: >
-        Only relevant when "Restore previous state" is selected, the recovery
-        threshold is above 0 and a host boot time sensor is set. Off keeps the
-        previous behaviour. When on:
-        (1) priming after the light returns from unknown/unavailable is also limited
-        to the host boot window, not only on HA start, so a Zigbee2MQTT restart or
-        update, or a plain HA restart, never flashes the lights;
-        (2) after a host boot the recovery checks that its first command was
-        delivered. If the light reports nothing back (e.g. Zigbee2MQTT is not running
-        yet while the MQTT broker still replays its stale retained state), it re-checks
-        every 10 s until Zigbee answers or the host boot window ends. A wall press
-        meanwhile makes the switch, not the saved snapshot, the target. If nothing
-        answers within the window, the recovery fires the event
-        switch_light_sync_recovery_failed (data: light, switch, waited_s — seconds
-        spent waiting) and stops without changing anything, so you can alert on it.
-        Once delivery is confirmed, one final command for the target state is always
-        sent, even when the light already reports that state;
-        (3) the light is primed only when the restore ends ON. A restore that ends OFF
-        is checked with one ON at the firmware boot level (the glow the bulbs already
-        show after a power cut) and then switched off, so there is no bright flash at
-        night. With an Adaptive Lighting switch set, the light is marked as manually
-        controlled in AL just before that ON, because AL's turn-on intercept would
-        otherwise replace the boot level with its own brightness on a light that reads
-        OFF; the OFF clears the mark. The bulbs' fragile first on-cycle is then left
-        to the next turn-on,
-        where the spurious-off re-drive covers it when the light reports the drop
-        (enable "Re-assert after turn-on" for lights that may not);
-        (4) the recovery holds until the light has reported nothing for at least 6 s,
-        so a late echo of its own commands cannot be mistaken for a device report.
-      default: false
+        Only after a host boot. Brightness of the first ON sent to a light that must
+        end up lit. Adaptive Lighting then takes over; without it the light stays at
+        this level.
+      default: 255
       selector:
-        boolean: {}
-    reassert_after_turn_on:
-      # The key keeps its original name so existing instances stay valid; it now
-      # covers turn-off as well.
-      name: Re-assert after turn-on and turn-off (optional)
-      description: >
-        Off keeps the previous behaviour. For lights (typically Zigbee2MQTT groups)
-        whose fixtures can end up in the wrong state without the light entity ever
-        showing it — a lost or late member report, a fixture that missed a group
-        command, or only some fixtures dropping.
-        (1) 5 s after the light turns on, and at the end of a restore that leaves it
-        on, the light is sent one bare turn-on (no brightness, colour or transition)
-        while both it and the switch are still ON. Fixtures that are lit do not change;
-        dark ones come back at the light's current level, so there is no flash. An off
-        within those 5 s cancels it.
-        (2) 30 s and 2 min after the light turns off, while both it and the switch are
-        still OFF, it is sent one bare turn-off. Fixtures that are off do not change;
-        one still lit because it missed the off goes off. It cannot clear the faint
-        glow a re-powered bulb may keep while reporting OFF (it ignores a plain OFF
-        then); the restore after a power cut clears that itself, with an ON at the
-        boot level before its OFF. An on meanwhile cancels it.
-      default: false
-      selector:
-        boolean: {}
-    fixtures_keep_state:
-      name: Fixtures keep their state through a power cut (optional)
-      description: >
-        Off keeps the previous behaviour. Turn on only when every fixture of the light
-        comes back from a power cut in the state it had before, e.g. Tuya TS0502B with
-        "do not disturb" enabled on each fixture (it must be set per fixture; setting
-        it on a Zigbee2MQTT group does not reach them). Commands sent to these fixtures
-        in the first seconds after power returns can leave them glowing while they
-        report OFF, so when on:
-        (1) a low ON (at or below the boot threshold) reported by the light itself,
-        with no command behind it, is ignored: no restore, no brightness lift, no
-        switch sync, no save. Re-powered fixtures report one for a few seconds while
-        they stay dark;
-        (2) after a detected Grenton CLU restart (see the CLU last-boot sensor) the
-        light is not commanded; only the switch is put back to the saved state;
-        (3) 20 s, 60 s, 2 min and 5 min after the restart, if the light and the switch
-        disagree, the light is driven to the switch (plain on or off).
-        Needs "Restore previous state" with a state store and a boot threshold above 0.
-      default: false
-      selector:
-        boolean: {}
-    clu_restart_flush:
-      name: Boot-glow flush after a CLU restart (optional)
-      description: >
-        Off keeps the light alone. For fixtures that come back from a power cut lit at
-        a low level and may then keep glowing while reporting OFF. When on, 20 s, 60 s,
-        2 min and 5 min after a Grenton CLU restart is detected (see the CLU last-boot
-        sensor), while both the light and the switch are OFF, the light is sent one ON
-        at the boot level (the threshold above, no transition) and an OFF 1 s later;
-        the ON then OFF clears that glow. Every pass is a short visible blink on
-        fixtures that were dark. A wall press or another change to the light during
-        that second wins. Needs a boot threshold above 0. Not needed with "Fixtures
-        keep their state through a power cut".
-      default: false
-      selector:
-        boolean: {}
-    al_off_is_device:
-      name: Off right after Adaptive Lighting is a device fault (optional)
-      description: >
-        Off keeps every off that carries an Adaptive Lighting context deliberate:
-        the switch follows it. Turn on only for bulbs that switch themselves off
-        right after an Adaptive Lighting colour change (TS0502B on Zigbee2MQTT). An
-        off then counts as the device, and the light is switched back on while the
-        Grenton switch is ON, when the off arrived in Adaptive Lighting's context and
-        either the light first reported Adaptive Lighting's change in that context
-        (Zigbee2MQTT groups do) or the off came at least 0.6 s after Adaptive
-        Lighting's command (a lone bulb, which reports nothing before it drops; the
-        drop lands at the end of the transition). Home Assistant files a state change
-        under the most recent command sent to the light, so an off by an automation
-        or the app that is followed within a fraction of a second by an Adaptive
-        Lighting adapt is also filed under Adaptive Lighting; its report trails the
-        adapt by less than one round trip, so it stays deliberate. Leave this off on
-        lights without the fault.
-      default: false
-      selector:
-        boolean: {}
-    clu_boot_sensor:
-      name: Grenton CLU last-boot sensor
-      description: >
-        The Grenton integration's (≥ 0.6.0) "Last boot" sensor of the CLU that owns
-        the switch; its restart_detected_at attribute tells a CLU restart from an
-        outage when the switch comes back from unavailable. After a restart the
-        switch holds the CLU's boot default, so the saved state is restored (or, with
-        no state store, the switch follows the light). After an outage the switch may
-        hold a wall press made meanwhile, so the light is driven to it when the light
-        itself has not changed since. Empty, or a sensor that is unavailable: the
-        switch always follows the light, as before.
-      default: sensor.grenton_clu_last_boot
-      selector:
-        entity:
-          domain: sensor
+        number:
+          min: 1
+          max: 255
+          step: 1
+
+# Every command this automation sends is preceded by a fresh "at" in the store, so its
+# own echoes are never newer than the intent.
+# Runs take milliseconds or just wait, and each one checks after waiting that the
+# intent has not moved on. So nothing blocks a wall press and nothing is dropped.
+mode: parallel
+max: 30
 
 variables:
-  target_light_id: !input target_light
-  grenton_switch_id: !input grenton_switch
-  post_outage_behavior: !input post_outage_behavior
-  recovery_brightness_threshold: !input recovery_brightness_threshold
-  prime_brightness: !input prime_brightness
-  state_store_id: !input state_store
-  saved_attributes: !input saved_attributes
-  adaptive_lighting_switch_id: !input adaptive_lighting_switch
-  host_boot_sensor_id: !input host_boot_sensor
-  clu_boot_sensor_id: !input clu_boot_sensor
-  host_boot_window: !input host_boot_window
-  settle_time: !input settle_time
-  quiet_recovery: !input quiet_recovery
-  reassert_after_turn_on: !input reassert_after_turn_on
-  fixtures_keep_state: !input fixtures_keep_state
-  clu_restart_flush: !input clu_restart_flush
-  al_off_is_device: !input al_off_is_device
-  # Whether a persistent state store is configured.
-  has_store: "{{ state_store_id not in ['', 'unknown', 'unavailable', none] }}"
-  # Whether an Adaptive Lighting switch is configured for this light. When true, the
-  # recovery path hands colour/brightness back to AL after it finishes (see the branch
-  # end), so AL does not latch our attributed turn_ons as a manual override.
-  has_al: "{{ adaptive_lighting_switch_id not in ['', 'unknown', 'unavailable', none] }}"
-  # Adaptive Lighting stamps every context it creates as
-  # "<10-char ULID time>:al:<name hash>:<which>:<index>" (create_context in
-  # custom_components/adaptive_lighting/switch.py; its own is_our_context_id tests for
-  # exactly this substring). The marker is in the context's ID; its parent_id is
-  # whoever called AL (an automation, a user) and carries no marker.
-  al_context_marker: ":al:"
-  # How long after AL's command (the time encoded in its context ID) an OFF in that
-  # context must arrive to count as the TS0502B's post-adapt drop when the light did
-  # not first report an ON in that context — clause 2 of `unintentional_change`.
-  # Drops land at the end of AL's transition: 0.7–2.1 s (5 group drops, 2026-12-05),
-  # 1.85 s (lone spot, 2026-12-09). A deliberate off that AL re-stamps was commanded
-  # BEFORE AL's call, so its report trails AL's by less than one round trip: 0.25 s
-  # (bathroom_led 2026-12-05), commanded states 0.12–0.53 s.
+  light_id: !input target_light
+  switch_id: !input grenton_switch
+  store_id: !input state_store
+  al_id: !input adaptive_lighting_switch
+  clu_id: !input clu_boot_sensor
+  boot_id: !input host_boot_sensor
+  boot_window: !input host_boot_window
+  glow_level: !input recovery_brightness_threshold
+  prime_level: !input prime_brightness
+  behavior: !input post_outage_behavior
+  managed: "{{ behavior == 'restore_previous' and store_id not in ['', none] }}"
+  has_al: "{{ managed and al_id not in ['', none] }}"
+  tid: "{{ trigger.id if trigger is defined and trigger.id is defined else '' }}"
+
+  # ---- Timing (ms unless noted) -------------------------------------------------
+  # Home Assistant files every state written within 5 s of a service call under that
+  # call's context; 7 s leaves a margin.
+  context_reuse_ms: 7000
+  # An OFF filed under Adaptive Lighting this soon after its command is a deliberate
+  # OFF that AL overtook; a TS0502B drop comes later (0.7–2.1 s measured).
   al_drop_min_ms: 600
-  # Crockford base32, the alphabet of a ULID. A context ID is a ULID whose first 10
-  # characters encode the millisecond it was created; decoded below to tell a
-  # context HA minted for a device report from one a service call brought along.
-  ulid_alphabet: "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
-  # THE definition of an UNINTENTIONAL change: nothing in HA decided it. Used by the
-  # spurious-firmware-off branch, the pipeline's device_originated, and — applied to
-  # the live state instead of the trigger — the foreign-change test in both repeat
-  # loops and the pipeline's `yielded`. Keep those inline copies in lockstep with
-  # this one (they carry the first two clauses; the third needs from_state).
-  #
-  # The test is "no service call is behind this state", read from how HA builds the
-  # state's context (core.py StateMachine.async_set_internal, helpers/entity.py):
-  # every entity service call stamps its context on the entity, and every state
-  # write within 5 s reuses it. Only when no call touched the entity for 5 s does HA
-  # mint a NEW context for the write — Context(id=ulid_at_time(timestamp)), so its ID
-  # encodes the write's own millisecond. A context that came with a call was created
-  # before the call, and a real device answers ≥ tens of ms later (measured
-  # 2026-11-18: every pure device report on the instance decoded to diff 0 ms, every
-  # commanded state to 120–530 ms; a voice off to 4.5 s, its pipeline began at the
-  # wake word).
-  #
-  #   1. minted context: no user, no parent, ID time == last_updated (±1 ms of
-  #      float rounding) → a pure device report.
-  #
-  #      Until 2026-11-18 this read "no user_id AND no parent_id". That also matched
-  #      every service call made in an ANONYMOUS context: an Assist voice satellite
-  #      (assist_satellite: `context or Context()` at pipeline start; the intent
-  #      calls light.turn_off with it), HomeKit Bridge (Context() per call), an
-  #      automation fired by a time trigger (no trigger context → Context(parent_id=
-  #      None)) and whatever it calls. A voice "turn off" with the switch on was
-  #      taken for the firmware fault and re-lit within ~0.3 s (office, 2026-11-18
-  #      17:25:39). Such calls are deliberate and now sync to the switch like any
-  #      other off.
-  #
-  #   2. (only with al_off_is_device) ON → OFF, the OFF in an AL context with no user,
-  #      and EITHER the ON carries that same AL context OR the OFF arrived
-  #      ≥ al_drop_min_ms after AL's command → the device. A firmware self-off landing within 5 s of
-  #      an AL adapt inherits AL's context (with the calling automation as
-  #      parent_id). AL never turns a light off, so an off in its context is never
-  #      AL's decision. Diagnosed 2026-09-28 (hall_track, trace ab9beeee): the
-  #      grace-period automation cleared manual_control, AL adapted, the TS0502B
-  #      group dropped off 1 s later, and with parent_id set the off was taken for
-  #      intentional — the switch was synced off and the store saved
-  #      {"state":"off"}. ~15 such drops a day on the track groups (2026-12-05).
-  #      Deliberately limited to OFF: after every turn-on AL adapts in a context
-  #      whose parent is the turn-on's own (the user's) context, so an ON in AL's
-  #      context is routinely the tail of a deliberate action. Counting those as
-  #      unintentional would let needs_wake fight AL's night-time brightness.
-  #
-  #      Why the from_state must be in that same AL context (2026-12-05): a state
-  #      carries the context of the LAST call that touched the entity, not of the
-  #      call that caused it. bathroom_led 20:04:56: an automation's light.turn_off
-  #      at .264, AL's adapt light.turn_on at .269 (set_manual_control false
-  #      re-adapted), the Shelly reported the off at .523 — in AL's context. The
-  #      bare AL test took it for the device and re-lit the strip 175 ms later. A
-  #      real drop follows AL's command being ANSWERED: the group first writes AL's
-  #      new colour as an ON in AL's context, then goes off (5/5 track drops checked
-  #      that day: ON write 0.1–0.5 s after AL's call, off 0.7–2.1 s after it). A
-  #      deliberate off racing AL has an older ON, in another context, as its
-  #      from_state. Residual: AL adapts twice around a deliberate off and the light
-  #      answers the first adapt only after the second was sent — the answer then
-  #      carries the second adapt's context and the off reads as the device.
-  #
-  #      Why the timing alternative (2026-12-09): that intermediate ON is Z2M's
-  #      optimistic GROUP publish on AL's command, not the fixture answering. A lone
-  #      TS0502B (living_room_track_spot_dining_table, out of its group since
-  #      2026-12-04) gets no such publish: AL's periodic adapt 16:28:41.845Z
-  #      (`…:al:JVQW:ntrv:NK`, no parent), the spot's OFF 1.85 s later with nothing
-  #      in between (Z2M log: only the OFF, brightness 254), from_state still the
-  #      17:27:03 turn-on → read as deliberate, switch synced off, store {"state":
-  #      "off"}. A deliberate off filed under AL was commanded before AL's call, so
-  #      it trails AL by less than one round trip (bathroom: 0.25 s); a drop trails
-  #      it by AL's transition (0.7–2.1 s). Residual: a deliberate off whose report
-  #      takes > al_drop_min_ms AND an AL adapt sent inside that window → re-lit.
-  #      Opt-in because the fault is the TS0502B's: other lights gain nothing from
-  #      the clause and keep only its risk. The live-state copies of this clause
-  #      (both repeat loops, `yielded`, the missed self-off step) have no from_state
-  #      and keep the bare AL test, gated by the input.
-  #
-  #   3. ON → OFF in ONE context that itself turned the light on (the light became on
-  #      after that context was created) → the device. One command switches a light
-  #      one way; a context that lit it cannot also have meant it dark seconds later.
-  #      This is the post-turn-on firmware drop (~3 s after a turn-on, inside the 5 s
-  #      reuse) under whatever context did the turn-on: a voice or HomeKit "on" (which
-  #      clause 1's old form covered by accident), this automation's own re-drive or
-  #      restore once its run has ended, a wall press via Scenario A, an HA-app
-  #      turn-on. The last-changed test keeps a deliberate off with a fade (the
-  #      light reports dimming "on" states in the off's context first) intentional:
-  #      that light came on long before the off's context existed. Not covered: one
-  #      script run that turns a light on and off again within 5 s while the switch
-  #      is on is read as the device and re-lit.
-  #
-  # Every clause fails toward "intentional" if HA ever changes how it mints contexts:
-  # firmware offs would then be synced off (the pre-2026-09-17 behaviour), never a
-  # deliberate off reverted.
-  unintentional_change: >-
-    {%- set s = trigger.to_state if trigger.to_state is defined else none %}
-    {%- set f = trigger.from_state if trigger.from_state is defined else none %}
-    {%- if s is none %}{{ false }}{% else %}
-    {%- set c = s.context %}
-    {%- set ns = namespace(t=0) %}
-    {%- for ch in c.id[:10] | upper %}{% set ns.t = ns.t * 32 + ulid_alphabet.find(ch) %}{% endfor %}
-    {{- (c.user_id is none and c.parent_id is none
-        and ((s.last_updated.timestamp() * 1000) | int - ns.t) | abs <= 1)
-       or (al_off_is_device and s.state == 'off' and c.user_id is none
-           and al_context_marker in c.id
-           and f is not none and f.state == 'on'
-           and (f.context.id == c.id
-                or (s.last_updated.timestamp() * 1000) | int - ns.t >= al_drop_min_ms))
-       or (s.state == 'off' and f is not none and f.state == 'on'
-           and f.context.id == c.id
-           and (f.last_changed.timestamp() * 1000) | int >= ns.t) }}
-    {%- endif %}
-  # An OFF reverted by the device: the light went OFF → ON, the ON carries the very
-  # context that switched it off, and the light went off after that context was
-  # created — i.e. the mirror image of clause 3 above. One command switches a light
-  # one way; a context that darkened it cannot also have meant it lit seconds later.
-  # It is a late member report (the fade's tail, a retried report) that HA wrote
-  # inside its 5 s context-reuse window, so it inherits the off's context — including
-  # a user_id when the off came from the HA app, which made it look like a user's
-  # turn-on. office_track 2026-11-24 23:29:11 → 15.90 (trace bd11f37f): an HA-app off,
-  # then office_track_linear_3 (weak link) reported ON at brightness 1, the group
-  # (all_members_off) read ON in the off's context, the pipeline yielded to it and
-  # turned switch.office_ceiling ON — the room lit again. Kept out of
-  # `unintentional_change` on purpose: that is about offs and boots; this is claimed
-  # by its own branch before the pipeline. Not covered: one script run that turns a
-  # light off and back on within 5 s while the switch is off is read as the device
-  # and switched off again (the mirror of clause 3's limit).
-  off_reverted: >-
-    {%- set s = trigger.to_state if trigger.to_state is defined else none %}
-    {%- set f = trigger.from_state if trigger.from_state is defined else none %}
-    {%- if s is none or f is none %}{{ false }}{% else %}
-    {%- set ns = namespace(t=0) %}
-    {%- for ch in s.context.id[:10] | upper %}{% set ns.t = ns.t * 32 + ulid_alphabet.find(ch) %}{% endfor %}
-    {{- s.state == 'on' and f.state == 'off' and f.context.id == s.context.id
-        and (f.last_changed.timestamp() * 1000) | int >= ns.t }}
-    {%- endif %}
-  # When this run started (epoch seconds). A Grenton switch whose last_changed is later
-  # changed while this run held the mode:single slot, so its own grenton_changed was
-  # dropped — see "dropped press" in Scenario A and before the pipeline's sync.
-  run_started: "{{ now().timestamp() }}"
-  # The switch's state when this run started. The dropped-press checks need it on/off:
-  # a switch that was unavailable at run start and came back mid-run is a recovery
-  # (its own grenton_recovered dropped), not a press.
-  switch_at_start: "{{ states(grenton_switch_id) }}"
-  # ── Restart vs outage (Grenton integration ≥ 0.6.0, 2026-11-25) ─────────────
-  # grenton_recovered (unavailable → value) follows either a CLU restart — the value
-  # is the CLU's boot default — or an outage / failed renewals with no restart — the
-  # value is the CLU's real state, possibly a wall press made meanwhile. The
-  # integration's contract: restart_detected_at on the CLU's last-boot sensor is
-  # written before the first post-restart value, is never earlier than the moment
-  # the entity went unavailable, and stays older than any later unavailable period
-  # without a restart. So the CLU restarted during THIS unavailable period iff
-  # restart_detected_at >= the moment the switch went unavailable
-  # (trigger.from_state.last_changed). Use the attribute, never the sensor's state
-  # or last_changed: those are also written at HA start, integration reload, and
-  # when the CLU first answers after HA started without it. Null at startup and
-  # after a reload (a restart while HA was down goes undetected — ha_start's job).
-  clu_restarted: >-
-    {%- set rt = as_timestamp(state_attr(clu_boot_sensor_id, 'restart_detected_at'), none) %}
-    {{ trigger.id == 'grenton_recovered' and rt is not none
-       and rt >= as_timestamp(trigger.from_state.last_changed) }}
-  # A wall press made during an outage: no restart, so the switch's value is real,
-  # and it disagrees with a light that has not changed since the switch went
-  # unavailable (a light that changed meanwhile is the newer intent and wins). Taken
-  # as a press — routed to Scenario A, which drives the light to the switch.
-  # Two guards keep a restart from passing for an outage:
-  #  - the sensor must be readable: without it there is no detection at all.
-  #  - the switch must have gone unavailable more than 5 min after this automation
-  #    was loaded (`this.last_changed`: HA start, or the automation being re-enabled
-  #    or reloaded). At startup restart_detected_at is null, so a CLU that HA started
-  #    without — e.g. both re-powered after a power cut — would come back with its
-  #    boot defaults reading as an outage. Measured 2026-11-25 19:26: the Grenton
-  #    switches were written 3.5 s before the automations, so a switch that is
-  #    unavailable at startup went unavailable before `this.last_changed`.
-  # Not covered: with detection off (the CLU does not answer the uptime read) a
-  # restart reads as an outage — integration contract.
+  # A report without a command this soon after an intent is an echo of older commands.
+  recent_ms: 30000
+  # Seconds to wait before acting on an event. 45 s for an unexplained ON, because a
+  # CLU restart has been detected up to 33 s after the fixtures came back.
+  wait_s: { late_on: 1, late_off: 5, phantom_on: 45, recovered: 3, follow: 1 }
+
+  # ---- The remembered intent ----------------------------------------------------
+  # Store: {"state": on|off, "at": when it was asked for or last re-sent (epoch ms),
+  #         "c": context of our last switch sync}
+  saved: >-
+    {% set d = states(store_id) | from_json(default={}) if managed else {} %}
+    {{ d if d is mapping else {} }}
+  now_ms: "{{ (now().timestamp() * 1000) | int }}"
+  intent: >-
+    {{ saved.state if saved.state is defined and saved.state in ['on', 'off']
+       else ('on' if is_state(light_id, 'on') else 'off') }}
+  # A stamp from the future (clock not set yet after a power cut) counts as none.
+  at: >-
+    {% set a = saved.at | default(0) | int(0) %}
+    {{ a if a <= now_ms + 5000 else 0 }}
+
+  # ---- What the triggering light state belongs to -------------------------------
+  light_at_start: "{{ states(light_id) }}"
+  upd_ms: >-
+    {{ (trigger.to_state.last_updated.timestamp() * 1000) | int
+       if tid == 'light_changed' else now_ms }}
+  # Creation time of the state's context: the first 10 characters of its ULID.
+  ctx_ms: >-
+    {% set ns = namespace(t=0) %}
+    {%- if tid == 'light_changed' %}
+    {%- for ch in trigger.to_state.context.id[:10] | upper %}
+    {%- set ns.t = ns.t * 32 + '0123456789ABCDEFGHJKMNPQRSTVWXYZ'.find(ch) %}
+    {%- endfor %}{% endif %}
+    {{- ns.t }}
+  # No command behind it: Home Assistant made the context for the report itself.
+  # (No user and no parent is not enough: voice, HomeKit and time triggers have
+  # neither.)
+  minted: >-
+    {{ tid == 'light_changed' and trigger.to_state.context.user_id is none
+       and trigger.to_state.context.parent_id is none
+       and (upd_ms - ctx_ms) | abs <= 1 }}
+  from_al: "{{ tid == 'light_changed' and ':al:' in trigger.to_state.context.id }}"
+  # A Zigbee2MQTT group shows a command's result at once, so a contrary report in the
+  # same context comes from a fixture. A lone bulb shows only what it reports, in
+  # order, so the last report in the newest context is the command's result.
+  is_group: "{{ state_attr(light_id, 'group_entities') is not none }}"
+  new_command: >-
+    {{ tid == 'light_changed' and not minted and not from_al
+       and (ctx_ms > at or (ctx_ms == at and not is_group)
+            or upd_ms - [ctx_ms, at] | max > context_reuse_ms) }}
+
+  # ---- Power events -------------------------------------------------------------
+  restart_ts: "{{ as_timestamp(state_attr(clu_id, 'restart_detected_at'), 0) }}"
+  boot_ts: "{{ as_timestamp(states(boot_id), 0) if boot_id not in ['', none] else 0 }}"
+  booted_recently: "{{ boot_ts > 0 and now().timestamp() - boot_ts < boot_window * 60 }}"
+  # The switch is back from an outage without a CLU restart and disagrees with a light
+  # that has not changed since: pressed meanwhile. Not within 5 min of this automation
+  # loading, when "unavailable" may just mean that Home Assistant was starting.
   outage_press: >-
     {%- set loaded = as_timestamp(this.last_changed, none)
                      if (this is defined and this.last_changed is defined) else none %}
-    {{ trigger.id == 'grenton_recovered' and not clu_restarted
-       and states(clu_boot_sensor_id) not in ['unknown', 'unavailable']
+    {{ tid == 'grenton_recovered'
+       and restart_ts < as_timestamp(trigger.from_state.last_changed)
+       and states(clu_id) not in ['unknown', 'unavailable']
        and loaded is not none
        and as_timestamp(trigger.from_state.last_changed) > loaded + 300
-       and states(grenton_switch_id) in ['on', 'off']
-       and states(target_light_id) in ['on', 'off']
-       and states(grenton_switch_id) != states(target_light_id)
-       and states[target_light_id].last_changed <= trigger.from_state.last_changed }}
-  # The saved snapshot (parsed from the store), read once at run start. Empty dict
-  # when no store is configured or the store holds no valid JSON yet.
-  saved: >-
-    {{ states(state_store_id) | from_json(default={}) if has_store else {} }}
-  # The saved attributes as a light.turn_on data dict (snapshot minus the 'state' key).
-  restore_data: >-
-    {% set ns = namespace(d={}) %}
-    {%- for k, v in saved.items() if k != 'state' %}{% set ns.d = dict(ns.d, **{k: v}) %}{%- endfor %}
-    {{ ns.d }}
+       and states(switch_id) in ['on', 'off']
+       and states(light_id) in ['on', 'off']
+       and states(switch_id) != states(light_id)
+       and states[light_id].last_changed <= trigger.from_state.last_changed }}
 
-mode: single
-# Dropping re-entrant triggers is the intended behaviour of mode:single here, so the
-# default WARNING-level "Already running" line is noise during any outage/restart burst.
-# Demoted to debug rather than silenced: the burst is still a real diagnostic signal for
-# a desync (see 836978b), so keep it retrievable by raising this automation's log level.
-max_exceeded: debug
+  # ---- The verdict (read this first in a trace) ---------------------------------
+  event: >-
+    {%- if not managed %}
+      {%- if outage_press or (tid == 'grenton_changed'
+                              and trigger.to_state.state != light_at_start) %}press
+      {%- elif tid in ['light_changed', 'light_recovered', 'grenton_recovered',
+                       'ha_start'] %}follow
+      {%- else %}ignore{% endif %}
+    {%- elif tid == 'grenton_changed' %}
+      {#- Our own sync echoes in our context. The first state in it may be the echo of
+          an earlier sync, so it is no press even if it contradicts the intent. A press
+          within 5 s of a sync finds the switch already in that context. #}
+      {%- set c = saved.c | default('') %}
+      {%- if trigger.to_state.state == intent
+             or (trigger.to_state.context.id == c
+                 and trigger.from_state.context.id != c) %}ignore
+      {%- else %}press{% endif %}
+    {%- elif tid == 'grenton_held' %}
+      {{- 'press' if states(switch_id) in ['on', 'off'] and states(switch_id) != intent
+          else 'ignore' }}
+    {%- elif tid == 'grenton_recovered' %}
+      {{- 'press' if outage_press else 'restore_switch' }}
+    {%- elif tid == 'clu_restarted' %}
+      {{- 'reconcile' if restart_ts > 0 and now().timestamp() - restart_ts < 120
+          else 'ignore' }}
+    {%- elif tid == 'ha_start' %}
+      {{- 'host_boot' if glow_level | int > 0 and boot_id not in ['', none]
+                         and (boot_ts == 0 or booted_recently)
+          else 'recovered' }}
+    {%- elif tid == 'light_recovered' %}recovered
+    {%- elif tid != 'light_changed' %}ignore
+    {%- elif new_command %}light_command
+    {%- elif trigger.to_state.state == intent %}
+      {{- 'confirmed_late' if minted and intent == 'on' else 'ignore' }}
+    {%- elif trigger.to_state.state == 'on' %}
+      {{- 'phantom_on' if minted and upd_ms - at > recent_ms else 'late_on' }}
+    {%- elif minted %}
+      {#- Never healed: a deliberate OFF delivered late looks exactly like this. #}
+      {%- if now().timestamp() - restart_ts < 60 %}ignore
+      {%- elif upd_ms - at > recent_ms %}light_command
+      {%- else %}late_off{% endif %}
+    {%- elif from_al and upd_ms - ctx_ms < al_drop_min_ms %}light_command
+    {%- else %}self_off{% endif %}
 
-trigger:
-  # User action from Grenton side (real state → real state, not a restart)
-  - platform: state
+triggers:
+  - trigger: state
     entity_id: !input grenton_switch
-    id: "grenton_changed"
-    not_from:
-      - unknown
-      - unavailable
-    not_to:
-      - unknown
-      - unavailable
-
-  # Grenton switch back from unavailable — a CLU restart (boot default) or an outage
-  # (real value, maybe a press made meanwhile); see clu_restarted / outage_press.
-  - platform: state
+    id: grenton_changed
+    not_from: [unknown, unavailable]
+    not_to: [unknown, unavailable]
+  # Safety net: a switch that still contradicts the intent after 2 s was pressed.
+  - trigger: state
     entity_id: !input grenton_switch
-    id: "grenton_recovered"
-    from:
-      - unknown
-      - unavailable
-    not_to:
-      - unknown
-      - unavailable
-
-  # Light state changed — real state to real state
-  - platform: state
+    id: grenton_held
+    not_from: [unknown, unavailable]
+    not_to: [unknown, unavailable]
+    for: "00:00:02"
+  - trigger: state
+    entity_id: !input grenton_switch
+    id: grenton_recovered
+    from: [unknown, unavailable]
+    not_to: [unknown, unavailable]
+  - trigger: state
     entity_id: !input target_light
-    id: "light_changed"
-    not_from:
-      - unknown
-      - unavailable
-    not_to:
-      - unknown
-      - unavailable
-
-  # Light recovered from unavailable (long outage — device went fully unavailable)
-  - platform: state
+    id: light_changed
+    not_from: [unknown, unavailable]
+    not_to: [unknown, unavailable]
+  - trigger: state
     entity_id: !input target_light
-    id: "light_recovered"
-    from:
-      - unknown
-      - unavailable
-    not_to:
-      - unknown
-      - unavailable
-
-  # Brightness changed while the light stayed "on" (no off/unavailable transition).
-  # Catches a firmware boot that drops to ~1% and reports no state-string change, so
-  # none of the state triggers above would fire.
-  #
-  # `for` debounces the turn-on ramp. Z2M publishes a turn-on as a sequence of
-  # brightness messages — 1 -> 252 -> 255 over ~10 s was measured on these groups on
-  # 2026-07-22 — and without this each step was its own run, so one turn-on produced
-  # four runs, most of them re-entrant noise that mode:single then had to drop.
-  # Intermediate values do not survive 3 s, so only the level the light settles at
-  # fires. Safe for what this trigger exists to catch: a genuine firmware boot sits
-  # at 1 % indefinitely, so it still fires, just 3 s later. light_changed is
-  # deliberately NOT debounced — the off/on sync must stay immediate.
-  #
-  # Side effect, relied on since 2026-12-05: HA nulls brightness while a light is
-  # off, so this also fires 3 s after every on→off (and after an off→on whose
-  # brightness then holds), carrying that change's own from_state/to_state — a
-  # replay of a light_changed that mode:single may have dropped. The spurious-off and
-  # reverted-off branches claim those replays. light_ct below does the same.
-  - platform: state
-    entity_id: !input target_light
-    attribute: brightness
-    id: "light_low"
-    for: "00:00:03"
-
-  # The light's colour temperature changed and held for 3 s — in practice an Adaptive
-  # Lighting adapt that sent moveToColorTemp, the command after which these TS0502B
-  # bulbs switch themselves off at the end of the transition. Feeds the AL re-assert
-  # step at the top of the action. The 3 s `for` puts the re-assert after AL's
-  # transition (1 s on every profile) has ended. Like light_low it also replays every
-  # on→off / off→on 3 s later (the colour is null while off); only the spurious-off
-  # and reverted-off branches claim those replays (2026-12-05).
-  - platform: state
-    entity_id: !input target_light
-    attribute: color_temp_kelvin
-    id: "light_ct"
-    for: "00:00:03"
-
-  # The light turned on and stayed on for 5 s. Feeds only the post-turn-on re-assert
-  # at the top of the action (reassert_after_turn_on); no branch below claims it. An
-  # off inside the 5 s cancels it; attribute-only changes (the brightness ramp, AL's
-  # adapt) do not. 5 s, not light_ct's 3 s: the post-turn-on self-off lands ~2–3 s
-  # after the command (2026-11-22), and a re-assert that arrives before it is wasted.
-  - platform: state
-    entity_id: !input target_light
-    from: "off"
-    to: "on"
-    for: "00:00:05"
-    id: "light_on_held"
-
-  # The light turned off and stayed off for 30 s / 2 min. Feeds only the post-turn-off
-  # re-assert at the top of the action (reassert_after_turn_on); no branch below
-  # claims it. An on meanwhile cancels it; attribute-only reports do not. Two
-  # triggers, one id: a fixture still rebooting or rejoining at the first pass gets
-  # the second. 2026-11-24: the fixtures' first reports after a power cycle spread
-  # over ~20 s and route errors went on ~60 s after the last OFF.
-  - platform: state
-    entity_id: !input target_light
-    to: "off"
-    for: "00:00:30"
-    id: "light_off_held"
-  - platform: state
-    entity_id: !input target_light
-    to: "off"
-    for: "00:02:00"
-    id: "light_off_held"
-
-  # A Grenton CLU restart was detected (restart_detected_at on the CLU's last-boot
-  # sensor changed) and 20 s / 60 s / 2 min / 5 min have passed. Feeds only the
-  # boot-glow flush (clu_restart_flush) and the post-restart reconcile
-  # (fixtures_keep_state) at the top of the action; no branch below claims it. A CLU restart power-cycles the track fixtures, which may come back
-  # glowing at the boot level while reporting OFF and rejoin the mesh late
-  # (living_room_track_spot_dining_table 2026-12-09: ~39 s after detection), so the
-  # flush is sent several times, blind. A later restart resets every timer. HA start
-  # and an integration reload set the attribute to null; the flush ignores that.
-  - platform: state
+    id: light_recovered
+    from: [unknown, unavailable]
+    not_to: [unknown, unavailable]
+  - trigger: state
     entity_id: !input clu_boot_sensor
     attribute: restart_detected_at
-    for: "00:00:20"
-    id: "clu_restart_flush"
-  - platform: state
-    entity_id: !input clu_boot_sensor
-    attribute: restart_detected_at
+    id: clu_restarted
     for: "00:01:00"
-    id: "clu_restart_flush"
-  - platform: state
-    entity_id: !input clu_boot_sensor
-    attribute: restart_detected_at
-    for: "00:02:00"
-    id: "clu_restart_flush"
-  - platform: state
-    entity_id: !input clu_boot_sensor
-    attribute: restart_detected_at
-    for: "00:05:00"
-    id: "clu_restart_flush"
-
-  - platform: homeassistant
+  - trigger: homeassistant
     event: start
-    id: "ha_start"
+    id: ha_start
 
-action:
-  # ─────────────────────────────────────────────────────────────────────────
-  # RE-ASSERT AFTER AN ADAPTIVE LIGHTING COLOUR CHANGE (2026-11-19).
-  #
-  # The firmware self-off after moveToColorTemp is not always visible to HA. With
-  # the Z2M groups on off_state: all_members_off (since 2026-11-19), the group reads
-  # OFF only when EVERY member reports OFF, so a fixture whose OFF report is lost —
-  # or a partial drop where some fixtures stay lit — leaves the group ON while the
-  # room is (partly) dark, and the spurious-firmware-off branch never fires. Nothing
-  # corrects it later: the fixtures' periodic messages are Tuya genBasic heartbeats
-  # (appVersion, 65506/65508) that carry no onOff, and Z2M only republishes its cache
-  # on them. Measured 2026-11-19 with Z2M at debug level.
-  #
-  # So 3 s after every AL colour change, with the switch ON and the light ON, send
-  # one BARE light.turn_on to the group. Measured on living_room_track: Z2M turns a
-  # bare {"state":"ON"} into ONE groupcast genLevelCtrl.moveToLevelWithOnOff(level=
-  # <cached group brightness>, transtime 0) — the same command AL itself sends on
-  # every brightness adapt, which has never provoked a self-off. A lit fixture does
-  # not change; a fixture switched off (spot_1 turned off by unicast, group still ON
-  # in HA) came back at the right level (read back: onOff 1, currentLevel 207) — and
-  # reported nothing on its own, so this cannot be detected, only re-asserted.
-  #
-  # Gated on AL's context marker in the triggering state, so a user's or the device's
-  # own colour change does nothing. Bare (no brightness, colour or transition): AL's
-  # intercept skips lights that are already ON, and its manual-control test counts
-  # only brightness/colour/effect, so this neither gets adapted nor latches AL
-  # (checked in AL's switch.py). Not inside the choose below, so the run ends in
-  # milliseconds and holds the mode:single slot no longer than any trigger does.
-  # Assumes AL's transition is under 3 s; a longer one would be cut short here.
-  #
-  # RE-ASSERT AFTER A TURN-ON (light_on_held, opt-in via reassert_after_turn_on,
-  # 2026-11-22). The same blind re-assert, 5 s after every off→on, whoever turned
-  # the light on. A turn-on reaches Z2M as ON + brightness + colour with AL's 1 s
-  # initial_transition, i.e. moveToLevelWithOnOff then moveToColorTemp — the same
-  # provocation — and the fixtures self-off ~2–3 s later. living_room_track,
-  # 13:32–13:39, right after a Z2M restart (the documented post-re-establishment
-  # fragility): 4 of 4 turn-ons went dark; in 3 of them late/retried member reports
-  # (spot_2 and spot_6 claimed ON at +12 s while dark) kept the all_members_off group
-  # ON, so no off ever reached HA and the room stayed dark. The light_ct path above
-  # fired 3 s after each of those turn-ons (color_temp_kelvin goes none → value on
-  # every off→on) but was gated out: a turn-on's state carries its caller's context
-  # (Scenario A's run, the dashboard user) — AL's intercept rewrites the call's data,
-  # not its context. Not merged into light_ct by dropping that gate: 3 s is too close
-  # to the drop. Recovery runs hold the slot past 5 s, so this trigger is dropped
-  # there; the pipeline's restore re-asserts at its own end instead (see there).
-  #
-  # Both cases gate on the LIVE light and switch being ON, so an off inside the
-  # window (a wrong wall press corrected) is never undone.
-  #
-  # RE-ASSERT AFTER A TURN-OFF (light_off_held, same opt-in, 2026-11-25). The
-  # inverse blind spot: a fixture that missed an OFF stays lit while the group reads
-  # OFF. A Z2M group reading OFF right after a group command proves nothing — Z2M
-  # publishes every member OFF optimistically the moment it sends the command, with no
-  # fixture answering (Z2M log, 2026-11-24 23:17:42/49/50). That night a Grenton CLU
-  # restart power-cycled three track groups; the self-boot restore sent its turn_offs
-  # while fixtures were still booting and rejoining (first reports spread over ~20 s,
-  # route errors until ~60 s later), the groups read OFF, and fixtures glowed at the
-  # boot level for 11 minutes. So 30 s and 2 min after every off, with the light and
-  # the switch both OFF, send one bare turn_off: an off fixture does not change, a lit
-  # one that missed the off goes off. It does NOT clear a boot glow: 2026-11-28, after
-  # the next CLU restart, fixtures kept glowing for ~36 h while reporting OFF — the
-  # re-asserts' bare OFFs that night, and a manual turn_off and a brightness 0 on
-  # 2026-11-29, changed nothing; only an ON followed by an OFF cleared it (the
-  # boot-glow off in the pipeline's assert loop). The 11-minute glow of 2026-11-24 was
-  # most likely the same thing. Not done here as ON + OFF: the light then reads OFF, so
-  # AL's intercept would raise the ON to its own brightness, and the ON → OFF would
-  # re-arm this trigger. Checked 2026-11-25: Z2M does send an OFF to a group it already
-  # reads off (the optimistic member publish followed at once) — the July 2026 belief
-  # that it suppresses it does not hold. A separate trigger rather than a tail inside the
-  # restore, so no run holds the mode:single slot for it and wall presses are never
-  # dropped on its account; it also covers fixtures that miss an ordinary off.
-  # Both offs gate on the LIVE light and switch, so a turn-on meanwhile is never undone.
-  # ─────────────────────────────────────────────────────────────────────────
-  - choose:
-      - conditions:
-          - condition: trigger
-            id: ["light_ct", "light_on_held"]
-          - condition: template
-            value_template: >-
-              {{ ((trigger.id == 'light_ct'
-                   and trigger.to_state.state == 'on'
-                   and al_context_marker in trigger.to_state.context.id)
-                  or (trigger.id == 'light_on_held' and reassert_after_turn_on))
-                 and is_state(target_light_id, 'on')
-                 and is_state(grenton_switch_id, 'on') }}
-        sequence:
-          - service: light.turn_on
+conditions: []
+
+actions:
+  - alias: Nothing to do
+    if: "{{ event == 'ignore' }}"
+    then:
+      - stop: Nothing to do
+
+  # ==============================================================================
+  # Power cut: the host has just booted. Zigbee2MQTT may start minutes later while
+  # the broker replays its old state, so a command counts as delivered only when the
+  # light reports something after it. Hence the first ON must change what it reports.
+  # ==============================================================================
+  - alias: Host boot
+    if: "{{ event == 'host_boot' }}"
+    then:
+      - variables:
+          started: "{{ now().timestamp() }}"
+          deadline: >-
+            {{ (boot_ts if boot_ts > 0 else now().timestamp()) + boot_window * 60 }}
+      - if: "{{ states(switch_id) in ['on', 'off'] and states(switch_id) != intent }}"
+        then:
+          - action: input_text.set_value
             target:
-              entity_id: !input target_light
-      - conditions:
-          - condition: trigger
-            id: "light_off_held"
-          - condition: template
-            value_template: >-
-              {{ reassert_after_turn_on
-                 and is_state(target_light_id, 'off')
-                 and is_state(grenton_switch_id, 'off') }}
-        sequence:
-          - service: light.turn_off
+              entity_id: "{{ store_id }}"
+            data:
+              value: "{{ {'state': intent, 'at': at, 'c': context.id} | to_json }}"
+          - action: "switch.turn_{{ intent }}"
             target:
-              entity_id: !input target_light
-      # ── Boot-glow flush after a CLU restart (trigger clu_restart_flush, opt-in
-      # via the clu_restart_flush input, 2026-12-09) ───────────────────────────
-      # Off on every live instance since the fixtures got Tuya do_not_disturb
-      # (fixtures_keep_state, below): every pass blinked rooms that were dark —
-      # 2026-12-09 20:00, 5–6 full blinks in the living room plus single fixtures,
-      # and 3–4 toggles per pass in the bedroom, which never glowed. Kept for
-      # fixtures that come back lit from a power cut.
-      # A CLU restart cuts and restores power to the track fixtures. A re-powered
-      # TS0502B can come up glowing at its boot level while REPORTING OFF, and only a
-      # commanded ON followed by an OFF clears it (see the boot-glow off in the
-      # pipeline). Nothing else catches that case: the light reads OFF, so the
-      # bare restore after grenton_recovered finds it at its target and commands
-      # nothing; the boot-glow off needs the light to read ON; light_off_held needs a
-      # transition to off; and the fixture's late OFF report changes no state in HA.
-      # 2026-12-09 19:40:18 (CLU restart, detected 19:40:27.6):
-      # living_room_track_spot_dining_table reported nothing at power-up, first
-      # reported at 19:41:06 (OFF, brightness 3) while glowing, and the light read OFF
-      # throughout. The bare restore (trace fe83791c) sent nothing. Groups get
-      # through only when a fixture self-reports ON first (2026-11-24 and 2026-11-28
-      # they did not).
-      #
-      # So, 20 s / 60 s / 2 min / 5 min after a detected restart, with the light AND
-      # the switch OFF (the target is off; a target of ON is left alone), send blind
-      # what clears the glow: ON at the boot level with no transition, 1 s, then a
-      # plain OFF. The light's state cannot tell whether a fixture glows, and a fixture
-      # may rejoin the mesh late, hence several passes. A fixture that is really dark
-      # lights at the boot level for ~1 s; a glowing one does not change and then
-      # goes dark. On an Adaptive Lighting light that reads OFF, AL's intercept would
-      # raise the ON to its own brightness, so the light is marked manual first; the
-      # OFF clears the mark (AL resets manual control on every light.turn_off).
-      #
-      # The switch wins: a wall press during the 1 s ends the wait. If the switch is
-      # then ON, no OFF is sent: the light is turned on bare and handed back to AL
-      # (marked manual and reading ON at the boot level, it would otherwise stay at
-      # that level). The check is repeated after the OFF, for a press in the gap. A
-      # change of the light by anyone else during the 1 s (the app, another
-      # automation, a voice satellite) also wins: no OFF, and AL is released if the
-      # light is on. That test is the assert loop's foreign test on the live state,
-      # restricted to states written after this run started — keep in lockstep with
-      # `yielded`.
-      #
-      # This run's own ON and OFF never reach the branches below: their
-      # light_changed land while this run holds the mode:single slot and are dropped,
-      # and light_on_held cannot fire because the ON lasts 1 s. light_low / light_ct
-      # replay the ON → OFF 3 s later; the spurious-off branch needs the switch ON and
-      # declines, the pipeline observes OFF/OFF and saves {"state":"off"}.
-      # light_off_held then sends its bare OFFs, which do nothing. The run holds the
-      # slot ~1.1 s. A pass that arrives while another run holds the slot is dropped
-      # (failed_single); four passes over 5 minutes make losing all of them unlikely
-      # but possible. A fixture that rejoins after the last pass keeps glowing.
-      - conditions:
-          - condition: trigger
-            id: "clu_restart_flush"
-          - condition: template
-            value_template: >-
-              {{ clu_restart_flush
-                 and recovery_brightness_threshold | int > 0
-                 and trigger.to_state is not none
-                 and trigger.to_state.attributes.get('restart_detected_at') is not none
-                 and is_state(target_light_id, 'off')
-                 and is_state(grenton_switch_id, 'off') }}
-        sequence:
-          - if:
-              - condition: template
-                value_template: "{{ has_al }}"
+              entity_id: !input grenton_switch
+      - repeat:
+          sequence:
+            # The intent is read again on every pass: a wall press meanwhile wins.
+            - variables:
+                live: "{{ states(store_id) | from_json(default={}) }}"
+                goal: "{{ live.state | default(intent) }}"
+                level: >-
+                  {% set l = (glow_level if goal == 'off' else prime_level) | int %}
+                  {{ [l - 1, 1] | max if state_attr(light_id, 'brightness') == l and l > 1
+                     else (2 if state_attr(light_id, 'brightness') == l else l) }}
+                sent: "{{ now().timestamp() }}"
+            - action: input_text.set_value
+              target:
+                entity_id: "{{ store_id }}"
+              data:
+                value: >-
+                  {{ {'state': goal, 'at': (now().timestamp() * 1000) | int + 1,
+                      'c': live.c | default('')} | to_json }}
+            # Otherwise AL would raise the glow level to its own brightness.
+            - if: "{{ has_al and goal == 'off' and not is_state(light_id, 'on') }}"
+              then:
+                - action: adaptive_lighting.set_manual_control
+                  continue_on_error: true
+                  data:
+                    entity_id: "{{ al_id }}"
+                    lights: "{{ [light_id] }}"
+                    manual_control: true
+            - action: light.turn_on
+              continue_on_error: true
+              target:
+                entity_id: !input target_light
+              data:
+                brightness: "{{ level }}"
+                transition: 0
+            - wait_template: >-
+                {{ states[light_id] is not none
+                   and states[light_id].last_updated.timestamp() > sent
+                   and states(light_id) in ['on', 'off'] }}
+              timeout: "00:00:10"
+              continue_on_timeout: true
+            - variables:
+                delivered: "{{ wait.completed }}"
+          until: "{{ wait.completed or now().timestamp() > deadline }}"
+      - variables:
+          delivered: >-
+            {{ states[light_id] is not none
+               and states[light_id].last_updated.timestamp() > started
+               and states(light_id) in ['on', 'off'] }}
+      - if: "{{ not delivered }}"
+        then:
+          - if: "{{ has_al }}"
             then:
-              - service: adaptive_lighting.set_manual_control
-                target:
-                  # Templated (not !input) — see the AL release at the end of the
-                  # pipeline.
-                  entity_id: "{{ adaptive_lighting_switch_id }}"
+              - action: adaptive_lighting.set_manual_control
+                continue_on_error: true
                 data:
-                  lights: ["{{ target_light_id }}"]
-                  manual_control: true
-          - service: light.turn_on
+                  entity_id: "{{ al_id }}"
+                  lights: "{{ [light_id] }}"
+                  manual_control: false
+          - event: switch_light_sync_recovery_failed
+            event_data:
+              light: "{{ light_id }}"
+              switch: "{{ switch_id }}"
+              waited_s: "{{ (now().timestamp() - started) | int }}"
+          - stop: Zigbee did not deliver within the host boot window
+      - delay: 1
+      - if: "{{ (states(store_id) | from_json(default={})).state | default(intent) == 'on' }}"
+        then:
+          - action: input_text.set_value
+            target:
+              entity_id: "{{ store_id }}"
+            data:
+              value: >-
+                {{ dict(states(store_id) | from_json(default={}),
+                        state='on', at=(now().timestamp() * 1000) | int + 1) | to_json }}
+          - action: light.turn_on
+            target:
+              entity_id: !input target_light
+          - if: "{{ has_al }}"
+            then:
+              - delay: 1
+              - action: adaptive_lighting.set_manual_control
+                continue_on_error: true
+                data:
+                  entity_id: "{{ al_id }}"
+                  lights: "{{ [light_id] }}"
+                  manual_control: false
+        else:
+          - action: input_text.set_value
+            target:
+              entity_id: "{{ store_id }}"
+            data:
+              value: >-
+                {{ dict(states(store_id) | from_json(default={}),
+                        state='off', at=(now().timestamp() * 1000) | int + 1) | to_json }}
+          - action: light.turn_off
+            target:
+              entity_id: !input target_light
+          # A fixture may rejoin the mesh late; a plain OFF is harmless to the others.
+          - delay: 60
+          - if: "{{ (states(store_id) | from_json(default={})).state | default('on') == 'off' }}"
+            then:
+              - action: input_text.set_value
+                target:
+                  entity_id: "{{ store_id }}"
+                data:
+                  value: >-
+                    {{ dict(states(store_id) | from_json(default={}),
+                            state='off', at=(now().timestamp() * 1000) | int + 1) | to_json }}
+              - action: light.turn_off
+                target:
+                  entity_id: !input target_light
+      - stop: Recovered after a host boot
+
+  # ==============================================================================
+  # Everything else: wait if the event needs it, then save, drive, sync, release.
+  # ==============================================================================
+  - if: "{{ event in wait_s }}"
+    then:
+      - delay: "{{ wait_s[event] }}"
+      - if: >-
+          {{ event in ['late_on', 'late_off', 'phantom_on']
+             and (states(store_id) | from_json(default={})).at | default(0) | int(0)
+                 != saved.at | default(0) | int(0) }}
+        then:
+          - stop: A newer intent or command took over
+
+  - variables:
+      live: "{{ states(store_id) | from_json(default={}) if managed else {} }}"
+      cur: "{{ live.state | default(intent) }}"
+      light_now: "{{ states(light_id) }}"
+      switch_now: "{{ states(switch_id) }}"
+      # An ON nobody asked for is a power-up unless nothing points to one.
+      power_event: >-
+        {{ switch_now not in ['on', 'off'] or booted_recently
+           or now().timestamp() - as_timestamp(
+                state_attr(clu_id, 'restart_detected_at'), 0) < 180 }}
+      goal: >-
+        {%- if event == 'press' %}{{ switch_now if tid == 'grenton_recovered'
+                                     else trigger.to_state.state }}
+        {%- elif event == 'light_command' %}{{ trigger.to_state.state }}
+        {%- elif event == 'late_off' %}{{ 'off' if light_now == 'off' else cur }}
+        {%- elif event == 'phantom_on' %}
+          {{- 'on' if light_now == 'on' and not power_event else cur }}
+        {%- elif event == 'follow' %}{{ light_now }}
+        {%- else %}{{ cur }}{% endif %}
+      drive: >-
+        {%- if event == 'press' %}{{ goal }}
+        {%- elif event == 'self_off' %}on
+        {%- elif event in ['late_on', 'phantom_on', 'recovered', 'reconcile']
+              and light_now in ['on', 'off'] and light_now != goal %}{{ goal }}
+        {%- else %}none{% endif %}
+      sync: >-
+        {{ goal in ['on', 'off'] and switch_now in ['on', 'off']
+           and event not in ['press', 'self_off', 'late_on', 'confirmed_late']
+           and (switch_now != goal or (managed and goal != intent)) }}
+      new_at: >-
+        {%- if drive != 'none' %}{{ (now().timestamp() * 1000) | int + 1 }}
+        {%- elif event == 'light_command' and new_command and ctx_ms >= at %}{{ ctx_ms }}
+        {%- elif event == 'light_command' or goal != cur %}{{ upd_ms }}
+        {%- else %}{{ live.at | default(0) }}{% endif %}
+
+  - if: >-
+      {{ managed and (drive != 'none' or sync or goal != cur
+                      or event == 'light_command') }}
+    then:
+      - action: input_text.set_value
+        target:
+          entity_id: "{{ store_id }}"
+        data:
+          value: >-
+            {{ {'state': goal, 'at': new_at | int,
+                'c': context.id if sync else live.c | default('')} | to_json }}
+
+  - choose:
+      # No transition: the room comes back at once instead of fading in.
+      - conditions: "{{ event == 'self_off' }}"
+        sequence:
+          - action: light.turn_on
             target:
               entity_id: !input target_light
             data:
-              brightness: "{{ recovery_brightness_threshold | int }}"
               transition: 0
-          # 1 s for the ON to land, cut short by a wall press.
-          - wait_for_trigger:
-              - platform: state
-                entity_id: !input grenton_switch
-                not_from:
-                  - unknown
-                  - unavailable
-                not_to:
-                  - unknown
-                  - unavailable
-            timeout: "00:00:01"
-          # Someone else changed the light after this run started (the run's own
-          # echo carries this run's context; a device report carries a context HA
-          # minted for it).
-          - variables:
-              flush_foreign: >-
-                {% set s = states[target_light_id] %}
-                {% set c = s.context %}
-                {% set ns = namespace(t=0) %}
-                {%- for ch in c.id[:10] | upper %}{% set ns.t = ns.t * 32 + ulid_alphabet.find(ch) %}{% endfor %}
-                {{ s.last_updated.timestamp() > run_started | float and
-                   c.id != context.id and c.parent_id != context.id and
-                   not (c.user_id is none and
-                        ((c.parent_id is none and
-                          ((s.last_updated.timestamp() * 1000) | int - ns.t) | abs <= 1) or
-                         (al_off_is_device and is_state(target_light_id, 'off') and
-                          al_context_marker in c.id))) }}
-          - if:
-              - condition: template
-                value_template: "{{ not is_state(grenton_switch_id, 'on') and not flush_foreign }}"
-            then:
-              - service: light.turn_off
-                target:
-                  entity_id: !input target_light
-          # The switch was turned ON during this run (it was OFF at its start): the
-          # press is the intent. Bare turn_on, then hand the light back to AL.
-          - if:
-              - condition: template
-                value_template: "{{ is_state(grenton_switch_id, 'on') }}"
-            then:
-              - service: light.turn_on
-                target:
-                  entity_id: !input target_light
-          - if:
-              - condition: template
-                value_template: >-
-                  {{ has_al and (is_state(grenton_switch_id, 'on')
-                                 or (flush_foreign and is_state(target_light_id, 'on'))) }}
-            then:
-              - service: adaptive_lighting.set_manual_control
-                target:
-                  entity_id: "{{ adaptive_lighting_switch_id }}"
-                data:
-                  lights: ["{{ target_light_id }}"]
-                  manual_control: false
-      # ── Reconcile after a CLU restart (fixtures_keep_state, 2026-12-09) ────────
-      # With fixtures that keep their state through a power cut, the pipeline
-      # leaves the light alone after a CLU restart (see "Fixtures keep their state"
-      # there): it only puts the switch back, and ignores the low ON a fixture reports
-      # by itself while it powers up. 2026-12-09 20:25 (do_not_disturb on, every
-      # living-room automation disabled): the room stayed dark with no blink and no
-      # glow, the spot came back ON at its level; living_room_track_linear_4 reported
-      # ON at brightness 1 for ~18 s (the group read ON at 3) and then OFF by itself.
-      # 20:18, same fixtures with the automations on: that report started a self-boot
-      # restore whose ON 5 → OFF ~6 s after power-up left fixtures glowing, until a
-      # second ON → OFF ~25 s later cleared it. So the fixtures are not commanded in
-      # the first seconds; this is the safety net for a report that sticks (or a
-      # light that really disagrees): 20 s / 60 s / 2 min / 5 min after the restart,
-      # if the light and the switch still disagree, drive the light to the switch,
-      # plain on/off, like Scenario A. Agreeing (the normal case), it sends nothing.
-      # The light's echo starts an ordinary run that syncs and saves. Mutually
-      # exclusive with the flush above (that one needs both OFF).
-      - conditions:
-          - condition: trigger
-            id: "clu_restart_flush"
-          - condition: template
-            value_template: >-
-              {{ fixtures_keep_state
-                 and trigger.to_state is not none
-                 and trigger.to_state.attributes.get('restart_detected_at') is not none
-                 and states(target_light_id) in ['on', 'off']
-                 and states(grenton_switch_id) in ['on', 'off']
-                 and states(target_light_id) != states(grenton_switch_id) }}
+      - conditions: "{{ drive == 'on' }}"
         sequence:
-          - if:
-              - condition: state
-                entity_id: !input grenton_switch
-                state: "on"
-            then:
-              - service: light.turn_on
-                target:
-                  entity_id: !input target_light
-            else:
-              - service: light.turn_off
-                target:
-                  entity_id: !input target_light
+          - action: light.turn_on
+            target:
+              entity_id: !input target_light
+      - conditions: "{{ drive == 'off' }}"
+        sequence:
+          - action: light.turn_off
+            target:
+              entity_id: !input target_light
 
-  - choose:
-      # ─────────────────────────────────────────────────────────────────────────
-      # SCENARIO A: user action from the Grenton side → drive the light to match,
-      # then record the result.
-      #
-      # The switch is the target here, so this branch acts FIRST and settles after:
-      # putting the settle up front would add a visible lag to every wall-switch
-      # press. That is the only reason A does not share the light-side pipeline
-      # below; the assert loop and the save guard are deliberately identical to it
-      # and must be kept in lockstep.
-      #
-      # Also takes a wall press made during a Grenton outage (`outage_press`: the
-      # switch came back from unavailable with no CLU restart, disagreeing with a
-      # light that has not changed since) — the same intent, arriving late. Every
-      # instance, store or not.
-      #
-      # A switch change the light already matches — the echo of this automation's
-      # own sync — ends at once, without a save (2026-12-05, see the first step).
-      # ─────────────────────────────────────────────────────────────────────────
-      - conditions:
-          - condition: template
-            value_template: "{{ trigger.id == 'grenton_changed' or outage_press }}"
-        sequence:
-          # ── Nothing to drive (2026-12-05) ───────────────────────────────────
-          # The switch already shows what the light shows: in practice the CLU's echo
-          # of this automation's own switch sync (pipeline observe, catch-all, a
-          # restore), ~0.6 s after it. The run that synced has already saved, and
-          # there is nothing to drive, so end at once instead of holding the
-          # mode:single slot through the save's 1 s settle. That hold was the window
-          # in which the post-turn-on firmware drop landed after every light-side
-          # turn-on (hall_track 2026-12-04, 5×: the drop came 0.15–0.9 s after the
-          # echo): its light_changed was dropped, this save stored {"state":"off"},
-          # and the room stayed dark. Now that off reaches the spurious-off branch
-          # live and is re-driven within ~0.2 s. A press changes the switch away from
-          # the light, so it does not stop here — a quick ON then OFF from the wall is
-          # untouched; nor does `outage_press`, which requires a disagreement. (A press
-          # that happens to agree, because the two were already out of sync, has
-          # nothing to drive either; it no longer re-saves the light's state.)
-          - if:
-              - condition: template
-                value_template: "{{ states(grenton_switch_id) == states(target_light_id) }}"
-            then:
-              - stop: "The switch already matches the light: nothing to drive or save"
-          # Drive the light to match the switch immediately — no settle up front, so
-          # a wall-switch press has no visible lag.
-          - choose:
-              - conditions:
-                  - condition: state
-                    entity_id: !input grenton_switch
-                    state: "on"
-                  - condition: state
-                    entity_id: !input target_light
-                    state: "off"
-                sequence:
-                  - service: light.turn_on
-                    target:
-                      entity_id: !input target_light
-              - conditions:
-                  - condition: state
-                    entity_id: !input grenton_switch
-                    state: "off"
-                  - condition: state
-                    entity_id: !input target_light
-                    state: "on"
-                sequence:
-                  - service: light.turn_off
-                    target:
-                      entity_id: !input target_light
-          # No defend loop here: the initial drive above is the whole on/off action,
-          # so a wall press frees the mode:single slot immediately instead of holding
-          # it ~5 s. Removed 2026-09-15 — across ~25 presses / 4 days / 4 rooms the loop
-          # never once re-drove a dropout (every run: 1 idle iteration, wait timed out),
-          # yet it held the slot on every press and was the main source of dropped
-          # re-presses. Its job was to catch the spurious post-turn-on dropout (~3 s
-          # later, "blink then stays off", 2026-08-18). WITHOUT it that dropout, if it
-          # recurs, lands as a light_changed after the run ends: the switch syncs to off
-          # AND the store is poisoned to {"state":"off"}. If wall turn-ons start
-          # collapsing back to off again, restore this loop (see git history).
-          # Save snapshot after the Grenton-driven light change
-          # (the resulting light_changed trigger is dropped by mode: single)
-          - if:
-              - condition: template
-                value_template: "{{ post_outage_behavior == 'restore_previous' and has_store }}"
-            then:
-              - wait_template: "{{ states(target_light_id) == states(grenton_switch_id) }}"
-                timeout: "00:00:03"
-              # Wait for the brightness reading itself, not just a fixed settle — see
-              # the same wait in the light-side pipeline for why 1 s is not enough on
-              # a Z2M group.
-              - wait_template: >-
-                  {{ not is_state(target_light_id, 'on') or
-                     state_attr(target_light_id, 'brightness') is not none }}
-                timeout: "00:00:03"
-              # Let the remaining colour attributes settle before snapshotting.
-              - delay: "00:00:01"
-              # Never persist a device-reported low/boot brightness, or an on-state
-              # whose brightness we could not read. Unlike the light-side pipeline
-              # there is no user test here: this branch reaches the light only via its
-              # own bare light.turn_on, so any level the light reports is the device's
-              # retained one and never a deliberate user setting. (The trigger's
-              # user_id describes who flipped the *switch*, which says nothing about
-              # the light's brightness.)
-              - if:
-                  - condition: template
-                    value_template: >-
-                      {{ states(target_light_id) in ['on', 'off'] and
-                         not (is_state(target_light_id, 'on') and
-                              (state_attr(target_light_id, 'brightness') is none or
-                               state_attr(target_light_id, 'brightness') | int(0)
-                                 <= recovery_brightness_threshold | int)) }}
-                then:
-                  - variables:
-                      snapshot_json: >-
-                        {% set st = states(target_light_id) %}
-                        {%- set ns = namespace(d={'state': st}) %}
-                        {%- if st == 'on' %}
-                        {%- for a in saved_attributes %}
-                        {%- set v = state_attr(target_light_id, a) %}
-                        {%- if v is not none %}{% set ns.d = dict(ns.d, **{a: v}) %}{% endif %}
-                        {%- endfor %}
-                        {%- endif %}
-                        {{ ns.d | to_json }}
-                  - service: input_text.set_value
-                    target:
-                      # Templated (not !input) so an empty/unset store doesn't put an
-                      # invalid literal entity_id in the target at config-load validation.
-                      # Guarded by has_store, so it only runs with a real helper set.
-                      entity_id: "{{ state_store_id }}"
-                    data:
-                      value: "{{ snapshot_json | trim }}"
-          # ── Dropped press (2026-11-25) ────────────────────────────────────────
-          # With a store, the save above holds the mode:single slot ~1.5–3 s after
-          # every press (two waits and a 1 s settle), so a second press inside that
-          # window has its grenton_changed dropped: wall ON then quickly OFF left the
-          # light ON with the switch OFF (bedroom 2026-09-19, a press 1 s after the
-          # previous one). The switch STATE still updates, so: if the switch changed
-          # after this run started and now disagrees with the light, that press is the
-          # user's intent — drive the light to the live switch, bare, as above. Last,
-          # so the slot is freed at once and the light's echo starts a normal run that
-          # saves the new state (it overwrites the snapshot this run just took).
-          # Never fires on the run's own press (it changed before run_started), and is
-          # a no-op without a store (the run ends milliseconds after the drive).
-          # A Grenton CLU restart whose unavailable → boot default lands inside this
-          # window is not a press: the integration writes restart_detected_at before
-          # the boot default, and never earlier than the unavailable moment, which
-          # for a switch available at run start is after run_started. Nor is a
-          # switch that was unavailable at run start (switch_at_start). With
-          # detection off a restart still reads as a press (integration contract).
-          # Same rule, same expression, before the pipeline's sync — keep in lockstep.
-          - if:
-              - condition: template
-                value_template: >-
-                  {{ switch_at_start in ['on', 'off']
-                     and states(grenton_switch_id) in ['on', 'off']
-                     and states(target_light_id) in ['on', 'off']
-                     and states(grenton_switch_id) != states(target_light_id)
-                     and as_timestamp(states[grenton_switch_id].last_changed)
-                           > run_started | float
-                     and (as_timestamp(state_attr(clu_boot_sensor_id, 'restart_detected_at'), none)
-                          or 0) < run_started | float }}
-            then:
-              - choose:
-                  - conditions:
-                      - condition: state
-                        entity_id: !input grenton_switch
-                        state: "on"
-                    sequence:
-                      - service: light.turn_on
-                        target:
-                          entity_id: !input target_light
-                default:
-                  - service: light.turn_off
-                    target:
-                      entity_id: !input target_light
+  - if: "{{ sync }}"
+    then:
+      - action: "switch.turn_{{ goal }}"
+        target:
+          entity_id: !input grenton_switch
 
-      # ─────────────────────────────────────────────────────────────────────────
-      # SPURIOUS FIRMWARE OFF: the light reported itself OFF with no one behind it
-      # while the Grenton switch — the user's standing intent — is still ON.
-      #
-      # These TS0502B bulbs do this after an Adaptive Lighting adapt with a
-      # transition: minutes after the last turn-on, ~all group members report OFF at
-      # FULL brightness (not the 1 % boot level) with no HA command behind it — a
-      # firmware bug (Z2M #13148), diagnosed here 2026-09-17. It is unintentional (see
-      # `unintentional_change`): no service call is behind it, so HA minted its
-      # context at the moment of the report. That is exactly what separates it from
-      # every real off, which arrives in the context of the call that caused it — a
-      # wall press via Scenario A, an HA-app off, another automation, and equally a
-      # voice satellite, HomeKit or a time-triggered automation, whose contexts carry
-      # no user and no parent (until 2026-11-18 those were mistaken for the device
-      # and re-lit). When the drop lands within ~5 s of an AL command it inherits
-      # AL's context instead — that case reached the pipeline until 2026-09-28 and was
-      # persisted as the light's real state (claimed only with al_off_is_device, and
-      # only after the light answered AL in that context or ≥ al_drop_min_ms after
-      # AL's command — see clause 2); within
-      # ~5 s of whatever turned the light on, it inherits that turn-on's context (clause 3 of the definition).
-      #
-      # Left to the pipeline/catch-all this off is taken for the light's own state:
-      # the switch is synced OFF and (on a restore_previous instance) the store is
-      # poisoned to {"state":"off"}, so the light stays dark AND the next recovery
-      # restores it dark. Instead, re-drive the light to the LIVE switch until it
-      # holds, and do NOT sync the switch off or save. Placed BEFORE the pipeline and
-      # the catch-all and gated only on trigger/context/switch (no brightness, so no
-      # settle is needed to classify) — it applies to every instance, because the bug
-      # is universal to these bulbs and the fix needs no store: it drives to the
-      # switch. A normal off still falls through to the branches below, because it
-      # carries its caller's context and fails the unintentional test here.
-      #
-      # REPLAYED OFF (2026-12-05). An off that lands while another run holds the
-      # mode:single slot has its own light_changed dropped, and nothing else saw it
-      # as the device: hall_track 2026-12-04, five times in 40 min, the post-turn-on
-      # drop (~2.2–2.7 s after an occupancy turn-on) landed inside Scenario A's save
-      # wait on the echo of this automation's own switch sync; 3 s later the
-      # light_low run reached the pipeline, which synced the switch OFF — the room
-      # stayed dark. That light_low run WAS the off, replayed: HA nulls a light's
-      # brightness and colour while it is off, so light_low and light_ct fire 3 s
-      # after every on→off (each `for: 3s`), with the very from_state/to_state pair
-      # of the dropped light_changed. So both are claimed here as well, judged by the
-      # same `unintentional_change`, while the light still holds that off (its
-      # last_changed is the replayed state's — a later off or on is not this one).
-      # When the off was handled in time, the re-drive lights the light within 3 s,
-      # which cancels both replays. Whichever of the two fires first takes the slot
-      # and the other is dropped; either way the same check runs. A deliberate off
-      # fails the test and falls through to the pipeline, which syncs it, as before.
-      # Costs ~3 s of dark compared to an off caught live. Bounded: one replay per
-      # off, and the re-drive's own offs bring their own triggers.
-      #
-      # This is safe where the 2026-07-22 re-assert loop was not, for the same two
-      # reasons Scenario A's defend loop was (see the foreign-change table in
-      # CLAUDE.md): each pass re-reads the LIVE switch and drives the light to it — so
-      # a user re-press is honoured even when its grenton_changed is dropped by
-      # mode:single while this run holds the slot, because the switch STATE still
-      # updates and is re-read — and it stops on a foreign change (a user_id, or
-      # another automation's parent, on the light). It does NOT bring back the
-      # dropped-re-press cost of the old Scenario A defend loop, which is why that loop
-      # could be removed and this one is acceptable: unlike it, this branch engages
-      # ONLY on an actual device-originated off, never on an ordinary press, so normal
-      # on/off traffic never holds the slot. Per pass it settles 1 s and does not sit
-      # in a long drift-watch. The turn_on carries no brightness or colour, so like
-      # Scenario A it never trips Adaptive Lighting and owes no AL release. It does
-      # carry `transition: 0`: AL's intercept keeps a caller-supplied transition in
-      # place of its `initial_transition` (1 s here), so the light snaps back instead
-      # of ramping up over a second — while ordinary turn-ons keep AL's soft ramp.
-      # AL counts only brightness/colour/effect as manual control (see
-      # get_light_control_attributes), so transition alone does not latch it.
-      # ─────────────────────────────────────────────────────────────────────────
-      - conditions:
-          - condition: trigger
-            id: ["light_changed", "light_low", "light_ct"]
-          - condition: template
-            # light_low / light_ct: only the replay of an on→off whose off the light
-            # still holds (see "Replayed off" above).
-            value_template: >-
-              {{ unintentional_change
-                 and trigger.to_state.state == 'off'
-                 and (trigger.id == 'light_changed'
-                      or (trigger.from_state.state == 'on'
-                          and states[target_light_id].last_changed
-                                == trigger.to_state.last_changed))
-                 and is_state(grenton_switch_id, 'on') }}
-        sequence:
-          - repeat:
-              sequence:
-                # Drive the light to the live switch. Only real on/off, never an
-                # 'unavailable' blip on the switch (a Grenton restart), so a transient
-                # switch dropout can never turn the light off. No brightness or
-                # colour, so Adaptive Lighting is not tripped (as in Scenario A);
-                # transition 0 only, so the recovery is instant (see above).
-                - choose:
-                    - conditions:
-                        - condition: template
-                          value_template: >-
-                            {{ is_state(grenton_switch_id, 'on')
-                               and not is_state(target_light_id, 'on') }}
-                      sequence:
-                        - service: light.turn_on
-                          target:
-                            entity_id: !input target_light
-                          data:
-                            transition: 0
-                    - conditions:
-                        - condition: template
-                          value_template: >-
-                            {{ is_state(grenton_switch_id, 'off')
-                               and not is_state(target_light_id, 'off') }}
-                      sequence:
-                        - service: light.turn_off
-                          target:
-                            entity_id: !input target_light
-                # 1 s settle only — no long drift-watch, so the mode:single slot is not
-                # held in a multi-second window. A press landing mid-run is not lost:
-                # the switch STATE updates even when its trigger is dropped, and the
-                # next pass re-reads it and drives the light to it. A second firmware
-                # drop ~3 s later lands after this run frees the slot, re-fires
-                # light_changed and re-enters here — self-healing across runs, paced by
-                # the firmware, which drops for one cycle before the ON sticks.
-                - delay: "00:00:01"
-              until:
-                - condition: template
-                  # Stop when the light has converged on the live switch, after 3
-                  # tries, or on a FOREIGN change — the same discriminator the assert
-                  # loop uses: a change that is neither this run's own echo (our
-                  # re-drives carry this run's context.id) nor unintentional per
-                  # `unintentional_change`, applied here to the live state. So a
-                  # repeat self-off in AL's context — AL re-adapting after our re-drive
-                  # — is re-driven rather than taken for a decision (with al_off_is_device;
-                  # here on the live state, without clause 2's from_state test).
-                  value_template: >-
-                    {% set s = states[target_light_id] %}
-                    {% set c = s.context %}
-                    {% set ns = namespace(t=0) %}
-                    {%- for ch in c.id[:10] | upper %}{% set ns.t = ns.t * 32 + ulid_alphabet.find(ch) %}{% endfor %}
-                    {{ states(target_light_id) == states(grenton_switch_id)
-                       or repeat.index >= 3
-                       or (c.id != context.id and
-                           not (c.user_id is none and
-                                ((c.parent_id is none and
-                                  ((s.last_updated.timestamp() * 1000) | int - ns.t) | abs <= 1) or
-                                 (al_off_is_device and is_state(target_light_id, 'off') and
-                                  al_context_marker in c.id)))) }}
+  # AL took these ONs for a manual override. 1 s lets it finish marking the light.
+  - if: >-
+      {{ has_al and goal == 'on'
+         and (event == 'confirmed_late' or (event == 'phantom_on' and light_now == 'on')
+              or (event == 'press' and light_at_start == 'on')) }}
+    then:
+      - delay: 1
+      - if: "{{ is_state(light_id, 'on') }}"
+        then:
+          - action: adaptive_lighting.set_manual_control
+            continue_on_error: true
+            data:
+              entity_id: "{{ al_id }}"
+              lights: "{{ [light_id] }}"
+              manual_control: false
 
-      # ─────────────────────────────────────────────────────────────────────────
-      # REVERTED OFF: the light came back ON in the very context that switched it off
-      # (`off_reverted`, see there) while the Grenton switch is OFF. The mirror image
-      # of the spurious-firmware-off branch above, with the same loop: re-drive the
-      # light to the LIVE switch until it holds, do NOT sync the switch on and do not
-      # save. Left to the pipeline, the ON carries the off's context — a user_id when
-      # the off came from the HA app, a parent when it came via a wall press — so it is
-      # taken for a deliberate turn-on: the switch is turned ON and the room lights
-      # again (office 2026-11-24 23:29:15). Placed before the pipeline (first match
-      # wins), gated only on trigger/context/switch, so every instance gets it.
-      #
-      # A wall press meanwhile is honoured: each pass re-reads the live switch and
-      # drives the light to it (bare, like Scenario A). The loop stops on a foreign
-      # change, exactly like the spurious-off loop. A deliberate turn-on never matches
-      # here: every service call brings a new context, so only a report inside the
-      # off's own 5 s window can carry it.
-      #
-      # Also claims the 3 s replay of that ON by light_low / light_ct (2026-12-05),
-      # exactly as the spurious-off branch does for an off: an ON whose own
-      # light_changed was dropped while another run held the slot (e.g. Scenario A's
-      # save wait) would otherwise reach the pipeline through light_low and turn the
-      # switch ON. Only while the light still holds that ON, and only when the
-      # replay's pair is that off→on — a turn-on whose brightness changes again
-      # within the 3 s (the ramp) replays an on→on and is not caught.
-      # ─────────────────────────────────────────────────────────────────────────
-      - conditions:
-          - condition: trigger
-            id: ["light_changed", "light_low", "light_ct"]
-          - condition: template
-            value_template: >-
-              {{ off_reverted
-                 and (trigger.id == 'light_changed'
-                      or states[target_light_id].last_changed
-                           == trigger.to_state.last_changed)
-                 and is_state(grenton_switch_id, 'off') }}
-        sequence:
-          - repeat:
-              sequence:
-                - choose:
-                    - conditions:
-                        - condition: template
-                          value_template: >-
-                            {{ is_state(grenton_switch_id, 'off')
-                               and not is_state(target_light_id, 'off') }}
-                      sequence:
-                        - service: light.turn_off
-                          target:
-                            entity_id: !input target_light
-                    - conditions:
-                        - condition: template
-                          value_template: >-
-                            {{ is_state(grenton_switch_id, 'on')
-                               and not is_state(target_light_id, 'on') }}
-                      sequence:
-                        - service: light.turn_on
-                          target:
-                            entity_id: !input target_light
-                - delay: "00:00:01"
-              until:
-                - condition: template
-                  # Same stop rule as the spurious-off loop — keep in lockstep.
-                  value_template: >-
-                    {% set s = states[target_light_id] %}
-                    {% set c = s.context %}
-                    {% set ns = namespace(t=0) %}
-                    {%- for ch in c.id[:10] | upper %}{% set ns.t = ns.t * 32 + ulid_alphabet.find(ch) %}{% endfor %}
-                    {{ states(target_light_id) == states(grenton_switch_id)
-                       or repeat.index >= 3
-                       or (c.id != context.id and
-                           not (c.user_id is none and
-                                ((c.parent_id is none and
-                                  ((s.last_updated.timestamp() * 1000) | int - ns.t) | abs <= 1) or
-                                 (al_off_is_device and is_state(target_light_id, 'off') and
-                                  al_context_marker in c.id)))) }}
-
-      # ─────────────────────────────────────────────────────────────────────────
-      # LIGHT-SIDE PIPELINE: every event that arrives from the light, plus HA start.
-      #
-      # One pipeline, one branch point. Recovery, self-boot and ordinary user actions
-      # are the same physical situation seen at different moments; what differs is
-      # only which way the data flows:
-      #
-      #   intent == 'restore'  →  write the LIGHT from the STORE
-      #   intent == 'observe'  →  write the STORE from the LIGHT
-      #
-      # Everything after that decision — priming, asserting the target, syncing the
-      # switch — is shared, so the three cases cannot drift apart in behaviour.
-      #
-      # Why classification happens INSIDE the branch rather than in `conditions:`:
-      # the boot test needs a brightness reading, and on these Z2M groups the state
-      # string arrives ~1.5 s before the brightness attribute. A condition would read
-      # the value before it exists, which is exactly the trap the settle pair closes.
-      #
-      # A device-originated `light_changed` to OFF while the switch is ON is claimed by
-      # the spurious-firmware-off branch above (first match wins) and never reaches
-      # here, nor does an OFF reverted with the switch OFF (the reverted-off branch);
-      # every other light_changed does. Nor do the 3 s light_low replays of those
-      # same changes (see the spurious-off branch, "Replayed off").
-      #
-      # `grenton_recovered` (the switch back from unavailable) joins here on
-      # restore_previous instances (2026-11-25). Since integration 0.5.0 a Grenton
-      # CLU restart reaches HA as unavailable → <boot default>, so the boot defaults
-      # land here instead of in Scenario A (2026-11-24 23:17:45: every User Feature
-      # reported off at once and Scenario A switched every LED strip off). Normally
-      # it is observe — the switch follows the light and nothing is commanded, as in
-      # the catch-all. But the same restart can power-cycle the track fixtures (it did
-      # that night), and syncing the switch to a light showing its boot glow would turn
-      # the switch ON. So when the light is ON at the boot level with a context HA
-      # minted for a device report (`boot_glow`), it is a recovery: the store is
-      # restored and the switch follows that. Priming follows light_recovered's rules
-      # (with quiet_recovery, only inside the host-boot window).
-      #
-      # Since integration 0.6.0 a detected CLU restart (`clu_restarted`) is a recovery
-      # too: the switch holds a boot default, the store holds the last state anyone
-      # chose. Without a boot glow it is a BARE restore (`bare_restore`): on/off from
-      # the store, no brightness/colour (the store's are from the last on/off, AL's
-      # are newer — re-sending them is a visible jump and an AL latch), no priming and
-      # no turn-on re-assert (a CLU restart does not touch the Zigbee link), no assert
-      # watch when the light already matches (no slot held), no AL release (nothing
-      # attributed, and a genuine manual override survives). Usually the light already
-      # matches the store and the run only puts the switch back.
-      # A wall press during a Grenton outage never gets here: `outage_press` routes it
-      # to Scenario A. Any other non-restart recovery stays observe.
-      # ─────────────────────────────────────────────────────────────────────────
-      - conditions:
-          - condition: trigger
-            id:
-              - "light_changed"
-              - "light_low"
-              - "light_recovered"
-              - "ha_start"
-              - "grenton_recovered"
-          - condition: template
-            value_template: "{{ post_outage_behavior == 'restore_previous' and has_store }}"
-        sequence:
-          # ── Settle ───────────────────────────────────────────────────────────
-          # Two different problems, two steps — do not collapse them into one.
-          #
-          # The delay is the settle: a Zigbee group can report an intermediate
-          # brightness before its final one, so a light_low trigger that read
-          # immediately could judge the boot test on a value the light is about to
-          # leave. It also gives the entity time to initialise on ha_start.
-          - delay: "00:00:01"
-          # The wait covers late arrival: the group reports state "on" first and
-          # carries the brightness in a separate later update. The settle above is not
-          # long enough on its own — the gap was measured at 1.53 s on these groups.
-          # Passes straight through when the light is not on (an off light
-          # legitimately has no brightness).
-          - wait_template: >-
-              {{ not is_state(target_light_id, 'on') or
-                 state_attr(target_light_id, 'brightness') is not none }}
-            timeout: "00:00:03"
-          - if:
-              - condition: template
-                value_template: "{{ states(target_light_id) in ['on', 'off'] }}"
-            then:
-              # ── Classify ─────────────────────────────────────────────────────
-              - variables:
-                  cur_on: "{{ is_state(target_light_id, 'on') }}"
-                  # An absent brightness means "unknown", not "zero" — HA reports every
-                  # light attribute as none while the entity is off, and for a moment
-                  # after it turns on. Coercing that to 0 made it satisfy any
-                  # <= threshold test, so every turn-on looked like a 1 % boot. Track
-                  # "known" separately and require it.
-                  cur_bri_known: "{{ state_attr(target_light_id, 'brightness') is not none }}"
-                  cur_bri: "{{ state_attr(target_light_id, 'brightness') | int(0) }}"
-                  # trigger.from_state / to_state do not exist on the ha_start trigger.
-                  from_on: >-
-                    {{ trigger.from_state is defined and trigger.from_state is not none
-                       and trigger.from_state.state == 'on' }}
-                  from_bri: >-
-                    {{ (trigger.from_state.attributes.get('brightness', 0)
-                        if (trigger.from_state is defined and trigger.from_state is not none)
-                        else 0) | int(0) }}
-                  # Nothing in HA decided this state — no user, automation, voice
-                  # satellite or bridge. One definition, shared with the spurious-off
-                  # branch and the repeat loops: see `unintentional_change` at the top.
-                  #
-                  # Neither user_id nor parent_id is enough: a Grenton wall-switch press
-                  # reaches the light through Scenario A with user_id null, and a voice
-                  # satellite's or HomeKit's call has neither. Only a context HA minted
-                  # for the report itself (or, opt-in, an off in AL's context after the
-                  # light answered AL in it or ≥ al_drop_min_ms after AL's command, or an off in the
-                  # same context that turned the light on) separates a
-                  # device-originated report from every path HA itself can take. On
-                  # this path that also keeps a voice turn-on that lands at the boot
-                  # level from being taken for a self-boot and "restored".
-                  #
-                  # Do NOT use bare `context` here: HA builds an automation's own context
-                  # as Context(parent_id=<trigger context id>) and never copies user_id
-                  # into it, so `context.user_id is none` is unconditionally true and is
-                  # dead code. The same construction is why a trace's `context.parent_id`
-                  # shows the TRIGGERING state's context ID, not that state's parent.
-                  #
-                  # Only for triggers whose states are the LIGHT's: on grenton_recovered
-                  # the trigger states are the switch's, and on ha_start there are none.
-                  device_originated: >-
-                    {{ unintentional_change
-                       if trigger.id in ['light_changed', 'light_low', 'light_recovered']
-                       else false }}
-                  # The light's CURRENT state was written by a device report: HA minted
-                  # its context (clause 1 of `unintentional_change`, on the live state).
-                  # Used only to recognise a boot glow on grenton_recovered.
-                  live_device: >-
-                    {% set s = states[target_light_id] %}
-                    {% set c = s.context %}
-                    {% set ns = namespace(t=0) %}
-                    {%- for ch in c.id[:10] | upper %}{% set ns.t = ns.t * 32 + ulid_alphabet.find(ch) %}{% endfor %}
-                    {{ c.user_id is none and c.parent_id is none
-                       and ((s.last_updated.timestamp() * 1000) | int - ns.t) | abs <= 1 }}
-                  # On at a KNOWN brightness at or below the boot threshold.
-                  at_boot_level: >-
-                    {{ recovery_brightness_threshold | int > 0 and cur_on and cur_bri_known
-                       and cur_bri <= recovery_brightness_threshold | int }}
-                  # ...and it just DROPPED into that zone. A repeated low→low report is
-                  # ignored so a device fighting back cannot create a wake loop.
-                  dropped_into_boot: >-
-                    {{ at_boot_level and
-                       (not from_on or from_bri > recovery_brightness_threshold | int) }}
-                  # A boot glow nothing in HA asked for.
-                  boot_glow: "{{ at_boot_level and live_device }}"
-                  # grenton_recovered is a recovery after a detected CLU restart, or
-                  # when the light shows a boot glow (see the pipeline header);
-                  # otherwise it is observe and the switch simply follows the light.
-                  is_recovery: >-
-                    {{ trigger.id in ['light_recovered', 'ha_start']
-                       or (trigger.id == 'grenton_recovered' and (clu_restarted or boot_glow)) }}
-                  # A CLU-restart restore with no boot glow: on/off only, nothing else.
-                  # Only meaningful when intent == 'restore'.
-                  bare_restore: "{{ trigger.id == 'grenton_recovered' and not boot_glow }}"
-                  # SELF-BOOT: the bulb powered itself up. It went off → on, came up at
-                  # the firmware boot level, and nothing in HA asked for it. The light
-                  # never went unavailable, so none of the recovery triggers fired — but
-                  # physically this is the same event, and it gets the same treatment.
-                  is_self_boot: >-
-                    {{ dropped_into_boot and not from_on and device_originated }}
-                  intent: "{{ 'restore' if (is_recovery or is_self_boot) else 'observe' }}"
-                  # A boot-level drop that is NOT a self-boot (the light was already on
-                  # and sank) still deserves its brightness corrected — but only its
-                  # brightness. On the observe path the light's own on/off state is the
-                  # user's intent and must never be overridden; deciding on/off from a
-                  # context-free device report is unsafe by construction, and doing it
-                  # here once switched off lights users had just turned on.
-                  needs_wake: >-
-                    {{ intent == 'observe' and dropped_into_boot and device_originated }}
-              # ── Fixtures keep their state (fixtures_keep_state, 2026-12-09) ────
-              # For fixtures that come back from a power cut in their previous state
-              # (TS0502B with Tuya do_not_disturb). Commands in the first seconds after
-              # power returns are what leaves them glowing (see the reconcile at the top
-              # of the action), so this path never commands the light for a CLU restart
-              # or for a fixture's own power-up report:
-              #  - grenton_recovered after a detected restart (clu_restarted), or showing
-              #    a boot glow: put the switch back to the saved state (restart only —
-              #    after an outage the switch's value is real) and stop. No light
-              #    command, no save.
-              #  - a low ON the light reported by itself (device_originated, at the boot
-              #    level): with these fixtures it is never a real boot — they come back
-              #    in their old state. Re-powered fixtures report it for a few seconds
-              #    while dark (living_room_track_linear_4, brightness 1, ~18 s, 2026-12-09
-              #    20:25), and it can arrive BEFORE the restart is detected (20:25:03 vs
-              #    20:25:04.5), so no time window is used. Stop: no restore, no wake, no
-              #    switch sync, no save. The fixture's own OFF report later is an
-              #    ordinary observe run; a report that sticks is fixed by the reconcile.
-              - if:
-                  - condition: template
-                    value_template: >-
-                      {{ fixtures_keep_state
-                         and ((trigger.id == 'grenton_recovered' and (clu_restarted or boot_glow))
-                              or (trigger.id in ['light_changed', 'light_low']
-                                  and device_originated and at_boot_level)) }}
-                then:
-                  - if:
-                      - condition: template
-                        value_template: >-
-                          {{ clu_restarted and saved.get('state') in ['on', 'off']
-                             and states(grenton_switch_id) in ['on', 'off']
-                             and states(grenton_switch_id) != saved.get('state') }}
-                    then:
-                      - if:
-                          - condition: template
-                            value_template: "{{ saved.get('state') == 'on' }}"
-                        then:
-                          - service: switch.turn_on
-                            target:
-                              entity_id: !input grenton_switch
-                        else:
-                          - service: switch.turn_off
-                            target:
-                              entity_id: !input grenton_switch
-                  - stop: "Fixtures keep their state: the light is left alone"
-              # ── Target ───────────────────────────────────────────────────────
-              - variables:
-                  # restore → the snapshot (which MAY legitimately be 'off'; there is no
-                  # user intent on this path to override). Falls back to the state the
-                  # light came back in, so priming can never strand it at the priming
-                  # level. observe → whatever the light itself says.
-                  target_state: >-
-                    {{ saved.get('state')
-                       if (intent == 'restore' and saved.get('state') in ['on', 'off'])
-                       else states(target_light_id) }}
-                  # Attributes to send alongside an "on". Empty means a bare turn_on,
-                  # which also means the assert loop below stays silent while the state
-                  # already matches instead of re-commanding a light nobody touched.
-                  apply_data: >-
-                    {{ restore_data
-                       if (intent == 'restore' and saved.get('state') == 'on' and not bare_restore)
-                       else ({'brightness': prime_brightness | int} if needs_wake else {}) }}
-                  # Whether priming may run. Only HA start is gated: a plain Core
-                  # restart leaves the lights powered and their Zigbee link intact, so
-                  # there is no fragile cycle to spend — priming then only makes a Z2M
-                  # group flap (2026-10-05: three 255 turn_ons on a group holding the
-                  # snapshot 'off' flapped for ~15 s and the room ended up lit). So on
-                  # ha_start, prime only if the HOST booted within the window. Fails
-                  # safe to priming when no sensor is set (states('') is 'unknown') or
-                  # it holds no valid timestamp. light_recovered and self-boot always
-                  # prime — there the light really did lose its link.
-                  #
-                  # With quiet_recovery, light_recovered is gated the same way. On a
-                  # Z2M group it never means a lone fixture dropped off: in 10 days of
-                  # history (2026-10-30..11-09) the track groups went unavailable only
-                  # together with the bridge — every Z2M restart/update (04:52, 00:21,
-                  # 04:10, 22:07) came back through light_recovered and flashed the
-                  # rooms at night — and a group with no retained state comes back
-                  # from unknown ~40 s after every plain HA restart (bedroom,
-                  # 2026-11-08 22:14). Self-boot keeps priming: the bulb itself
-                  # re-powered.
-                  host_boot_ts: "{{ as_timestamp(states(host_boot_sensor_id), none) }}"
-                  boot_recent: >-
-                    {{ host_boot_ts is not none and
-                       now().timestamp() - host_boot_ts <= host_boot_window | float(10) * 60 }}
-                  # grenton_recovered (a boot glow found when the Grenton switch comes
-                  # back, see the pipeline header) is gated like light_recovered. A bare
-                  # restore (a CLU restart without a boot glow) never primes.
-                  prime_allowed: >-
-                    {{ not (intent == 'restore' and bare_restore)
-                       and (trigger.id not in (['ha_start', 'light_recovered', 'grenton_recovered']
-                                               if quiet_recovery else ['ha_start'])
-                            or host_boot_ts is none or boot_recent) }}
-                  # Set by the wait-for-Zigbee loop below when the user presses the wall
-                  # switch while Zigbee is not delivering: from then on the live switch,
-                  # not the snapshot, is the target. Always false without quiet_recovery.
-                  follow_switch: false
-                  # Set by the wait-for-Zigbee block below once delivery is confirmed:
-                  # the assert loop then sends its first command even when the light
-                  # already reads the goal. Always false without quiet_recovery.
-                  final_command: false
-                  # How long the light must stay quiet before a result is judged. With
-                  # quiet_recovery the settle measures last_updated (any report, not
-                  # just on/off) for at least 6 s — longer than HA's 5 s window during
-                  # which a device report reuses the context of the command before it.
-                  # Every run of this automation (ha_start included: its context has no
-                  # parent, trace 992bb727) issues commands with user_id AND parent_id
-                  # null. Under the pre-2026-11-18 unintentional test an echo that
-                  # outlived the run read as the device's own doing (a spurious off, or a
-                  # self-boot from the 1 → 252 → 255 turn-on ramp); the minted-context
-                  # test now reads it as ours. The tail stays because it also keeps a
-                  # flapping group's late reports inside the slot, where they cannot
-                  # reach the observe path and be synced or saved.
-                  settle_need: >-
-                    {{ ([settle_time | float(0), 6] | max) if quiet_recovery
-                       else settle_time | float(0) }}
-              # ── Wait for Zigbee (quiet_recovery, after a host boot) ───────────
-              # 2026-11-09 power cut: the host booted 08:59:48, the router came up
-              # later, and Z2M restart-looped (coordinator unreachable over TCP) until
-              # 09:02:00. Mosquitto's persistence had kept the retained messages from
-              # before the outage — bridge/state "online" and the groups "off" — and
-              # replayed them when HA connected at 09:00:48, so every group looked
-              # available and off while nothing could reach it. The 09:01:29 ha_start
-              # recovery primed three times into the void (the dropout watch sees the
-              # stale "off" and completes at once), found state == target, and
-              # "succeeded"; the fixtures stayed at their power-on glow.
-              #
-              # A command that should change the state but is followed by NO report
-              # at all was not delivered. So the first command doubles as a delivery
-              # check, and a command was delivered when the light reported anything
-              # (last_updated moved) after it — Z2M publishes a group's state as soon
-              # as it sends the group command. The check must be a command that
-              # changes what the light reports, or a live Z2M would look dead:
-              #   target on  → the first prime (prime_brightness - 1 if the light
-              #                already reads on at exactly prime_brightness)
-              #   target off → ON at the firmware boot level (the threshold, one
-              #                step off it if the light already reads exactly that):
-              #                the glow the bulbs already show after a power cut, so
-              #                nothing visible. With the final OFF below it is the ON
-              #                then OFF that clears a fixture's boot glow (see
-              #                "boot-glow off" in the assert loop); until 2026-11-29 a
-              #                light that read ON got a bare turn_off here, which
-              #                leaves a glowing fixture glowing.
-              #                On an Adaptive Lighting light that reads OFF, AL's
-              #                turn-on intercept would replace this level with its own
-              #                brightness (≥ 10 % at night on the track profile — a
-              #                visible flash; it overwrites the call's brightness for
-              #                any light it adapts that is off, and skips only lights
-              #                already on or marked manual). So with has_al a light that
-              #                reads OFF is first marked manual in AL; the OFF that ends
-              #                the restore clears the mark (AL resets manual control on
-              #                every light.turn_off), the release at the end does when a
-              #                wall press made the restore end ON, and the undelivered
-              #                stop below releases it explicitly.
-              # Undelivered → wait up to 10 s and check again, until Zigbee answers
-              # or the host boot window ends. Polling the light, not
-              # zigbee2mqtt/bridge/state: its retained "online" is replayed on every
-              # HA start and automation reload and can be stale, and an mqtt-triggered
-              # run would be a second run racing this one under mode:single. Polling
-              # loses nothing — a Z2M start during any step is caught by the next check.
-              #
-              # The slot is held while waiting, so a wall press meanwhile has its own
-              # grenton_changed dropped. It could not have reached the light anyway, but
-              # it is the user's intent: the wait watches for it and from then on the
-              # live switch, not the snapshot, is the target (follow_switch).
-              #
-              # Never past the window: if Zigbee never answers, fire
-              # switch_light_sync_recovery_failed and stop without restoring,
-              # syncing or saving — the trace shows delivered: false.
-              - if:
-                  - condition: template
-                    value_template: >-
-                      {{ quiet_recovery and intent == 'restore'
-                         and recovery_brightness_threshold | int > 0
-                         and trigger.id in ['ha_start', 'light_recovered'] and boot_recent }}
-                then:
-                  - variables:
-                      check_since: "{{ now().timestamp() }}"
-                  - repeat:
-                      sequence:
-                        - choose:
-                            - conditions:
-                                - condition: template
-                                  value_template: >-
-                                    {{ (states(grenton_switch_id)
-                                        if (follow_switch and
-                                            states(grenton_switch_id) in ['on', 'off'])
-                                        else target_state) == 'on' }}
-                              sequence:
-                                - service: light.turn_on
-                                  target:
-                                    entity_id: !input target_light
-                                  data:
-                                    brightness: >-
-                                      {{ prime_brightness | int - 1
-                                         if (is_state(target_light_id, 'on') and
-                                             state_attr(target_light_id, 'brightness') | int(0)
-                                               == prime_brightness | int)
-                                         else prime_brightness | int }}
-                          default:
-                            # Mark manual first on a light that reads OFF (see above).
-                            - if:
-                                - condition: template
-                                  value_template: "{{ has_al and not is_state(target_light_id, 'on') }}"
-                              then:
-                                - service: adaptive_lighting.set_manual_control
-                                  target:
-                                    # Templated (not !input) — see the AL release at the end.
-                                    entity_id: "{{ adaptive_lighting_switch_id }}"
-                                  data:
-                                    lights: ["{{ target_light_id }}"]
-                                    manual_control: true
-                            - service: light.turn_on
-                              target:
-                                entity_id: !input target_light
-                              data:
-                                brightness: >-
-                                  {% set t = recovery_brightness_threshold | int %}
-                                  {{ ((t - 1) if t > 1 else (t + 1))
-                                     if (is_state(target_light_id, 'on') and
-                                         state_attr(target_light_id, 'brightness') | int(0) == t)
-                                     else t }}
-                        # Wakes on any report from the light (delivery), or on a wall
-                        # press; otherwise re-checks after 10 s.
-                        - wait_for_trigger:
-                            - platform: state
-                              entity_id: !input target_light
-                              id: "light"
-                            - platform: state
-                              entity_id: !input grenton_switch
-                              id: "press"
-                              not_from:
-                                - unknown
-                                - unavailable
-                              not_to:
-                                - unknown
-                                - unavailable
-                          timeout: "00:00:10"
-                        - if:
-                            - condition: template
-                              value_template: >-
-                                {{ wait.trigger is not none and wait.trigger.id == 'press' }}
-                          then:
-                            - variables:
-                                follow_switch: true
-                      until:
-                        - condition: template
-                          value_template: >-
-                            {{ (states(target_light_id) in ['on', 'off'] and
-                                as_timestamp(states[target_light_id].last_updated)
-                                  > check_since | float)
-                               or now().timestamp() - host_boot_ts
-                                    > host_boot_window | float(10) * 60
-                               or repeat.index >= 720 }}
-                  - variables:
-                      delivered: >-
-                        {{ states(target_light_id) in ['on', 'off'] and
-                           as_timestamp(states[target_light_id].last_updated)
-                             > check_since | float }}
-                  # Undelivered: announce it before stopping. This is the only reliable
-                  # sign that Zigbee2MQTT never came up after a power cut — its bridge
-                  # connection sensor cannot be trusted then (the broker replays a
-                  # stale retained "online"). Fired once, only here; nothing listens
-                  # unless the user adds an automation for it.
-                  - if:
-                      - condition: template
-                        value_template: "{{ not delivered }}"
-                    then:
-                      # Undo any AL manual mark set by the check: no OFF follows on
-                      # this path to clear it, and a latched light would not be adapted
-                      # on its next turn-on. Unconditional with has_al (the mark may
-                      # have been set on any pass); this only runs within the host
-                      # boot window, when AL's in-memory flags were just reset anyway.
-                      - if:
-                          - condition: template
-                            value_template: "{{ has_al }}"
-                        then:
-                          - service: adaptive_lighting.set_manual_control
-                            target:
-                              entity_id: "{{ adaptive_lighting_switch_id }}"
-                            data:
-                              lights: ["{{ target_light_id }}"]
-                              manual_control: false
-                      - event: switch_light_sync_recovery_failed
-                        event_data:
-                          light: "{{ target_light_id }}"
-                          switch: "{{ grenton_switch_id }}"
-                          waited_s: "{{ (now().timestamp() - check_since | float) | int }}"
-                      - stop: "Zigbee did not deliver within the host boot window"
-                  # Delivered: the assert loop's first pass must command the goal even
-                  # if the light already reads it. A group with off_state:
-                  # last_member_state can read "off" while fixtures still glow at the
-                  # check level (a member report lost), and the report that confirmed
-                  # delivery may not have been caused by the check at all (Z2M
-                  # publishing group state at its own start), so the check may never
-                  # have reached the fixtures. A turn_off to a light that is really
-                  # off changes nothing.
-                  - variables:
-                      final_command: true
-              # ── Prime ────────────────────────────────────────────────────────
-              # These bulbs are unreliable for exactly one on-cycle after their Zigbee
-              # link is re-established: the first turn_on lands, and ~3 s later every
-              # group member reports a spurious OFF — at FULL brightness, so this is not
-              # the 1 % boot state — collapsing the group back to off. A second turn_on
-              # sticks. The fragility does not expire on its own: it survives for as long
-              # as the light stays off, so a recovery at 00:14 was still ambushing the
-              # first turn-on at 11:26 the next morning. Spend that doomed cycle here.
-              #
-              # It matters even when the restore will end in 'off': these bulbs light up
-              # at the last level they were COMMANDED to, so priming is what leaves them
-              # with a usable remembered level for the next manual turn-on. Priming at
-              # 10 % once left every fixture coming on dim.
-              #
-              # Skipped on an HA start that was not a host boot — see prime_allowed.
-              #
-              # With quiet_recovery, skipped too when the restore ends OFF: priming
-              # needs a real ON at a sensible level, which at night is a bright flash
-              # in a room that is about to go dark. The fragile cycle then falls on the
-              # next turn-on, where the spurious-firmware-off branch re-drives the
-              # drop. The remembered boot level is lifted on that turn-on only on an
-              # Adaptive Lighting light (AL's intercept adds its brightness to a turn-on
-              # of a light that reads OFF); Scenario A has had no wake step of its own
-              # since 27eb974, and needs_wake never fires on a commanded turn-on. Skipping
-              # the prime also drops the commanded ON that used to come before a
-              # restore's OFF, and without one a re-powered fixture can keep glowing
-              # (2026-11-28); the boot-glow off in the assert loop sends that ON at the
-              # glow level instead.
-              - if:
-                  - condition: template
-                    value_template: >-
-                      {{ intent == 'restore' and recovery_brightness_threshold | int > 0
-                         and prime_allowed
-                         and (not quiet_recovery or
-                              (states(grenton_switch_id)
-                               if (follow_switch and states(grenton_switch_id) in ['on', 'off'])
-                               else target_state) == 'on') }}
-                then:
-                  - repeat:
-                      sequence:
-                        # The delivery check above may already have been this prime:
-                        # the light then reads on at prime_brightness. Do not send it
-                        # twice — every extra turn_on lengthens a Z2M group's flap.
-                        - if:
-                            - condition: template
-                              value_template: >-
-                                {{ not (quiet_recovery and repeat.first
-                                        and is_state(target_light_id, 'on')
-                                        and state_attr(target_light_id, 'brightness') | int(0)
-                                              == prime_brightness | int) }}
-                          then:
-                            - service: light.turn_on
-                              target:
-                                entity_id: !input target_light
-                              data:
-                                brightness: "{{ prime_brightness | int }}"
-                        # Let the command reach the device before judging the result.
-                        - delay: "00:00:01"
-                        # Watch for the spurious dropout: this goes true if the bulb
-                        # falls back to off OR sinks into the boot zone. If it holds
-                        # instead, the wait times out — so wait.completed is precisely
-                        # the "it dropped" signal.
-                        - wait_template: >-
-                            {{ not is_state(target_light_id, 'on') or
-                               (state_attr(target_light_id, 'brightness') is not none and
-                                state_attr(target_light_id, 'brightness') | int(0)
-                                  <= recovery_brightness_threshold | int) }}
-                          timeout: "00:00:04"
-                      until:
-                        - condition: template
-                          value_template: "{{ not wait.completed or repeat.index >= 3 }}"
-                  # Settle: let the group finish reacting to the priming before the
-                  # assert loop reads it. A Z2M group whose members report out of order
-                  # flaps for seconds after a burst of turn_ons, and a drive issued
-                  # mid-flap is judged against noise. Polls last_changed rather than
-                  # using a wait_template because now() in a wait_template re-renders
-                  # only once a minute. 0.5 s per poll, capped at 40 polls (20 s).
-                  # With quiet_recovery it measures last_updated against settle_need
-                  # (see there). Same loop as the settle in the assert loop below — keep
-                  # in lockstep.
-                  - repeat:
-                      while:
-                        - condition: template
-                          value_template: >-
-                            {{ repeat.index <= 40 and
-                               (now() - (states[target_light_id].last_updated if quiet_recovery
-                                         else states[target_light_id].last_changed)
-                               ).total_seconds() < settle_need | float(0) }}
-                      sequence:
-                        - delay:
-                            milliseconds: 500
-              # ── Assert ───────────────────────────────────────────────────────
-              # Applying the target once is not enough, and this is the subtle part.
-              # Priming only proves the bulb accepts an ON — the target is a SEPARATE
-              # command and just as fragile inside the same window. The group members
-              # disagree: some take the turn_off while others stay on, and because Z2M
-              # computes a group as on when ANY member is on, the group flips back a few
-              # seconds later. Office flipped back on 3.7 s after a correct turn_off on
-              # 2026-07-21.
-              #
-              # Staying inside the run is half the fix: it holds the mode:single slot, so
-              # the spurious flip's own light_changed is dropped instead of being taken
-              # for a user action, synced to the switch and written to the store.
-              #
-              # Entered only when there is something to assert. On an ordinary user
-              # action the light is already at the target and apply_data is empty, so
-              # the loop would command nothing yet still spend its full watch window
-              # holding the mode:single slot — delaying the switch sync below by
-              # several seconds on every single press. Skip it in that case; a state
-              # HA never commanded is not one this run put at risk. The same holds for a
-              # bare restore (a CLU restart) whose light already matches the store.
-              - if:
-                  - condition: template
-                    value_template: >-
-                      {{ (intent == 'restore' and not bare_restore) or needs_wake or
-                         states(target_light_id) != target_state }}
-                then:
-                  - repeat:
-                      sequence:
-                        # This pass's target: target_state, or — after a wall press
-                        # during the wait for Zigbee (follow_switch) — the LIVE switch,
-                        # re-read every pass so a press whose own trigger mode:single
-                        # dropped (an on then off a few seconds later) is still
-                        # honoured, as a bare on/off like Scenario A's. Never an
-                        # 'unavailable' switch (a Grenton restart): that falls back to
-                        # target_state. The until below inlines the same expression —
-                        # keep the two, and the sync's, in lockstep.
-                        - variables:
-                            goal: >-
-                              {{ states(grenton_switch_id)
-                                 if (follow_switch and states(grenton_switch_id) in ['on', 'off'])
-                                 else target_state }}
-                        # final_command: after a confirmed delivery the first pass
-                        # always commands the goal (see the wait for Zigbee).
-                        - if:
-                            - condition: template
-                              value_template: >-
-                                {{ (final_command and repeat.first) or
-                                   states(target_light_id) != goal or
-                                   (apply_data | length > 0 and not follow_switch) }}
-                          then:
-                            - choose:
-                                - conditions:
-                                    - condition: template
-                                      value_template: "{{ goal == 'on' }}"
-                                  sequence:
-                                    - service: light.turn_on
-                                      target:
-                                        entity_id: !input target_light
-                                      data: "{{ {} if follow_switch else apply_data }}"
-                              default:
-                                # ── Boot-glow off (2026-11-29) ──────────────────
-                                # A TS0502B that re-powered and was then sent only an
-                                # OFF can keep glowing at its boot level for good while
-                                # reporting OFF: a further OFF, or brightness 0, does
-                                # nothing; a commanded ON followed by an OFF clears it.
-                                # 2026-11-28 02:48, a Grenton CLU restart power-cycled
-                                # the hall, living room and office tracks: the
-                                # self-boot restores (target off; quiet_recovery, so no
-                                # prime) sent bare OFFs, the groups read OFF, and the
-                                # fixtures glowed for ~36 h — through eight more
-                                # self-reported ONs on 2026-11-29 14:56, each answered
-                                # by a bare OFF. Cleared on 2026-11-29 by an ON at the
-                                # boot level (or a bare ON, which lit them at the
-                                # remembered boot level) followed ~1 s later by this
-                                # automation's plain turn_off, on all three groups. Not
-                                # tested: whether it also clears within seconds of
-                                # power returning.
-                                #
-                                # So a restore that switches off a light reading ON at
-                                # the boot level (or ON before its brightness arrived) —
-                                # a self-boot, a boot glow, a fixture booting mid-run —
-                                # first sends one ON at the threshold, then the OFF. No
-                                # visible flash: the threshold is the glow level, and
-                                # Adaptive Lighting cannot raise it, because AL's
-                                # intercept skips a light that already reads ON. The OFF
-                                # resets AL's manual control (AL does so on every
-                                # light.turn_off), so nothing stays latched. After a host
-                                # boot (quiet_recovery) the delivery check's own ON at the
-                                # boot level comes before this OFF in any case. Without
-                                # the threshold (0) there is no boot level to recognise
-                                # or to send, and a plain OFF is sent as before.
-                                - if:
-                                    - condition: template
-                                      value_template: >-
-                                        {{ intent == 'restore'
-                                           and recovery_brightness_threshold | int > 0
-                                           and is_state(target_light_id, 'on')
-                                           and (state_attr(target_light_id, 'brightness') is none or
-                                                state_attr(target_light_id, 'brightness') | int(0)
-                                                  <= recovery_brightness_threshold | int) }}
-                                  then:
-                                    - service: light.turn_on
-                                      target:
-                                        entity_id: !input target_light
-                                      data:
-                                        brightness: "{{ recovery_brightness_threshold | int }}"
-                                        transition: 0
-                                    - delay: "00:00:01"
-                                - service: light.turn_off
-                                  target:
-                                    entity_id: !input target_light
-                        # Let the command land before judging whether it stuck.
-                        - delay: "00:00:01"
-                        # Watch for the state drifting off target. This times out —
-                        # leaving wait.completed false — when it holds, so a timeout is
-                        # the success signal and a completed wait means "it flipped,
-                        # re-assert".
-                        - wait_template: "{{ states(target_light_id) != goal }}"
-                          timeout: "00:00:04"
-                        # Settle before judging. If the watch caught a flip, the group
-                        # may still be flapping (a 9-member group with off_state:
-                        # last_member_state flapped ~15 s on 2026-10-05); judging it
-                        # mid-flap burned all retries and left whatever the last
-                        # report said. Wait until it has been quiet for settle_time
-                        # (cap 20 s), then judge the SETTLED state below. With
-                        # settle_time ≤ 4 it is a no-op when the watch timed out, since
-                        # the light has then been quiet ~4 s already, so a clean restore
-                        # takes no longer than before. Same loop as the post-priming
-                        # settle above. With quiet_recovery this is also the run's
-                        # quiet tail: the last pass cannot end until the light has
-                        # reported nothing for settle_need (≥ 6 s), so no echo of this
-                        # run's commands outlives it.
-                        - repeat:
-                            while:
-                              - condition: template
-                                value_template: >-
-                                  {{ repeat.index <= 40 and
-                                     (now() - (states[target_light_id].last_updated if quiet_recovery
-                                               else states[target_light_id].last_changed)
-                                     ).total_seconds() < settle_need | float(0) }}
-                            sequence:
-                              - delay:
-                                  milliseconds: 500
-                      until:
-                        - condition: template
-                          # Done when the settled state is the target, after 5 drives,
-                          # or on a FOREIGN change. Re-asserting exists to fight
-                          # spurious device flips, never a deliberate command — a loop
-                          # that cannot tell them apart switches off lights the user
-                          # just turned on (Scenario A, 2026-07-22).
-                          #
-                          #   our own command  → the light carries THIS run's context id
-                          #                      (HA reuses it for the device's echo too),
-                          #                      or a child of it: AL's post-turn-on adapt
-                          #                      runs with our context as its parent
-                          #   spurious flip    → a context HA minted for the report (ID
-                          #                      time == last_updated) — or an OFF
-                          #                      inheriting an AL command's context
-                          #                      (al_off_is_device only)
-                          #   user action      → user_id set
-                          #   other automation → a parent that is not ours
-                          #   anonymous caller → no user, no parent, but not minted: a
-                          #   (voice, HomeKit,   deliberate call — stop
-                          #    time trigger)
-                          #
-                          # so only the first two are worth re-asserting against. The
-                          # "spurious flip" test is `unintentional_change` (top), applied
-                          # to the live state — keep the two in lockstep, and keep this
-                          # whole foreign test in lockstep with `yielded` below.
-                          value_template: >-
-                            {% set s = states[target_light_id] %}
-                            {% set c = s.context %}
-                            {% set ns = namespace(t=0) %}
-                            {%- for ch in c.id[:10] | upper %}{% set ns.t = ns.t * 32 + ulid_alphabet.find(ch) %}{% endfor %}
-                            {% set goal = states(grenton_switch_id)
-                                 if (follow_switch and states(grenton_switch_id) in ['on', 'off'])
-                                 else target_state %}
-                            {{ states(target_light_id) == goal or repeat.index >= 5 or
-                               (c.id != context.id and c.parent_id != context.id and
-                                not (c.user_id is none and
-                                     ((c.parent_id is none and
-                                       ((s.last_updated.timestamp() * 1000) | int - ns.t) | abs <= 1) or
-                                      (al_off_is_device and is_state(target_light_id, 'off') and
-                                       al_context_marker in c.id)))) }}
-              # ── Missed self-off (observe) ────────────────────────────────────
-              # The light went OFF while this run held the mode:single slot, so that
-              # off's own light_changed was dropped and the spurious-firmware-off
-              # branch never saw it. The sync below would read it as the light's truth:
-              # living_room_track 2026-11-19 16:27:41, an ON echo of the branch's
-              # re-drive started this run, a late member OFF in the same context
-              # landed 41 ms later, and 1 s on the switch was synced OFF and the store
-              # saved {"state":"off"}. off_state: all_members_off makes a lone late
-              # member harmless, but the all-member post-turn-on drop (1.08 s after
-              # an ON that same minute) can still land inside the 1 s settle.
-              #
-              # So apply `unintentional_change` to the live off, with the ON that
-              # started this run as its from_state: the three clauses of the top-level
-              # definition, inlined — keep in lockstep (clause 2 without its from_state
-              # test: the immediate predecessor of the live off is not visible here).
-              # Device → re-drive like the
-              # spurious-firmware-off branch (one pass; its echo starts a new run that
-              # checks again) and stop: no sync, no save. Deliberate → falls through.
-              - if:
-                  - condition: template
-                    value_template: >-
-                      {% set s = states[target_light_id] %}
-                      {% set f = trigger.to_state if trigger.to_state is defined else none %}
-                      {% set c = s.context %}
-                      {% set ns = namespace(t=0) %}
-                      {%- for ch in c.id[:10] | upper %}{% set ns.t = ns.t * 32 + ulid_alphabet.find(ch) %}{% endfor %}
-                      {{ intent == 'observe' and trigger.id in ['light_changed', 'light_low']
-                         and f is not none and f.state == 'on'
-                         and s.state == 'off' and is_state(grenton_switch_id, 'on')
-                         and ((c.user_id is none and c.parent_id is none
-                               and ((s.last_updated.timestamp() * 1000) | int - ns.t) | abs <= 1)
-                              or (al_off_is_device and c.user_id is none
-                                  and al_context_marker in c.id)
-                              or (f.context.id == c.id
-                                  and (f.last_changed.timestamp() * 1000) | int >= ns.t)) }}
-                then:
-                  - service: light.turn_on
-                    target:
-                      entity_id: !input target_light
-                    data:
-                      transition: 0
-                  - stop: "Re-drove a device self-off that landed during this run"
-              # ── Missed reverted off (observe) ────────────────────────────────
-              # The mirror image: this run started on an OFF, and within its settle the
-              # light came back ON in that off's own context (`off_reverted`, inlined
-              # with the OFF that started this run as from_state — keep in lockstep).
-              # That ON's own light_changed was dropped by mode:single, so the
-              # reverted-off branch never saw it, and the sync below would read it as
-              # the light's truth (the switch stays/turns ON, a 1 % brightness is saved
-              # as a deliberate dim). The off is the intent: switch the light off again
-              # and stop — no switch condition, as the switch may not have been synced
-              # off yet; the echo starts a new run that syncs the switch and saves.
-              - if:
-                  - condition: template
-                    value_template: >-
-                      {% set s = states[target_light_id] %}
-                      {% set f = trigger.to_state if trigger.to_state is defined else none %}
-                      {% set ns = namespace(t=0) %}
-                      {%- for ch in s.context.id[:10] | upper %}{% set ns.t = ns.t * 32 + ulid_alphabet.find(ch) %}{% endfor %}
-                      {{ intent == 'observe' and trigger.id == 'light_changed'
-                         and f is not none and f.state == 'off' and s.state == 'on'
-                         and f.context.id == s.context.id
-                         and (f.last_changed.timestamp() * 1000) | int >= ns.t }}
-                then:
-                  - service: light.turn_off
-                    target:
-                      entity_id: !input target_light
-                  - stop: "Switched off again a light that came back on in its off's context"
-              # ── Dropped press (observe, 2026-11-25) ──────────────────────────
-              # A wall press that landed while this run held the slot had its
-              # grenton_changed dropped, and the sync below would then put the switch
-              # back to the light — the press undone. Typical: wall ON, then OFF ~3–4 s
-              # later, while the light_low run that follows every turn-on (3 s after
-              # the brightness settles, ~1 s long) is deciding. If the switch changed
-              # after this run started and disagrees with the light, the press is the
-              # intent: drive the light to the live switch (bare, like Scenario A) and
-              # stop — no sync, no save; the light's echo starts a normal run that
-              # syncs and saves. Observe only: a restore keeps syncing the switch to its
-              # target (a press during a restore's prime/assert is still not covered),
-              # because the switch change most likely to land inside a restore is a
-              # Grenton CLU restart's boot default, which must not drive the light.
-              # A CLU restart detected during this run is not a press (see Scenario A).
-              # Same rule, same expression, at the end of Scenario A — keep in lockstep.
-              - if:
-                  - condition: template
-                    value_template: >-
-                      {{ intent == 'observe'
-                         and switch_at_start in ['on', 'off']
-                         and states(grenton_switch_id) in ['on', 'off']
-                         and states(target_light_id) in ['on', 'off']
-                         and states(grenton_switch_id) != states(target_light_id)
-                         and as_timestamp(states[grenton_switch_id].last_changed)
-                               > run_started | float
-                         and (as_timestamp(state_attr(clu_boot_sensor_id, 'restart_detected_at'), none)
-                              or 0) < run_started | float }}
-                then:
-                  - choose:
-                      - conditions:
-                          - condition: state
-                            entity_id: !input grenton_switch
-                            state: "on"
-                        sequence:
-                          - service: light.turn_on
-                            target:
-                              entity_id: !input target_light
-                    default:
-                      - service: light.turn_off
-                        target:
-                          entity_id: !input target_light
-                  - stop: "Drove the light to a wall press that landed during this run"
-              # ── Sync ─────────────────────────────────────────────────────────
-              # observe → the switch follows the light (the light is the truth).
-              # restore → the switch follows target_state, NEVER the momentary light.
-              # On 2026-10-05 a restore to 'off' read the flapping group at a transient
-              # 'on' (a report 20 ms earlier) and turned the switch on; grenton_changed
-              # then drove the light on for good. Following the target means a flap
-              # outlasting the assert loop can at worst leave the light briefly wrong
-              # with the switch right — and if the switch's own grenton_changed lands
-              # after this run, Scenario A drives the light to the target too.
-              #
-              # Except when the assert loop yielded: a user or another automation took
-              # the light over (the same foreign test as the loop's until, on the live
-              # state). Then the light IS someone's intent, so the switch follows it —
-              # syncing it to the snapshot would undo the takeover via Scenario A.
-              #
-              # With follow_switch the target IS the live switch, so this is a no-op:
-              # the user's press stands.
-              - variables:
-                  yielded: >-
-                    {% set s = states[target_light_id] %}
-                    {% set c = s.context %}
-                    {% set ns = namespace(t=0) %}
-                    {%- for ch in c.id[:10] | upper %}{% set ns.t = ns.t * 32 + ulid_alphabet.find(ch) %}{% endfor %}
-                    {{ c.id != context.id and c.parent_id != context.id and
-                       not (c.user_id is none and
-                            ((c.parent_id is none and
-                              ((s.last_updated.timestamp() * 1000) | int - ns.t) | abs <= 1) or
-                             (al_off_is_device and is_state(target_light_id, 'off') and
-                              al_context_marker in c.id))) }}
-                  sync_to: >-
-                    {% set goal = states(grenton_switch_id)
-                         if (follow_switch and states(grenton_switch_id) in ['on', 'off'])
-                         else target_state %}
-                    {{ goal if (intent == 'restore' and not yielded)
-                       else states(target_light_id) }}
-              - choose:
-                  - conditions:
-                      - condition: template
-                        value_template: "{{ sync_to == 'on' and is_state(grenton_switch_id, 'off') }}"
-                    sequence:
-                      - service: switch.turn_on
-                        target:
-                          entity_id: !input grenton_switch
-                  - conditions:
-                      - condition: template
-                        value_template: "{{ sync_to == 'off' and is_state(grenton_switch_id, 'on') }}"
-                    sequence:
-                      - service: switch.turn_off
-                        target:
-                          entity_id: !input grenton_switch
-              # ── Save ─────────────────────────────────────────────────────────
-              # ONLY on the observe path. A save on the restore path is how the store
-              # gets poisoned: the priming level would become the "previous" state and
-              # the next recovery would faithfully restore the light to it. A poisoned
-              # store is silent and self-perpetuating — it only shows up on the NEXT
-              # recovery, as the light being restored to the wrong state.
-              #
-              # A brightness at or below the threshold is persisted ONLY when it is a
-              # deliberate dim, which means both: a user (not the device) caused it,
-              # AND the light was already on. The second half is what makes the test
-              # honest — you cannot dim a light you just turned on, so a low reading on
-              # an off->on transition is always the turn-on ramp caught mid-flight, no
-              # matter who initiated it. Without `from_on` the "user dimmed it"
-              # carve-out swallowed the ramp and persisted brightness 1 (observed
-              # 2026-07-22, trace 43ec2e20: from_bri 1 -> cur_bri 252). Harmless while
-              # the next run overwrites it, but if a turn-on is the last event before
-              # an outage the store holds 1 and the next recovery restores the room to
-              # 1 %.
-              #
-              # An unknown brightness is rejected too: snapshotting an on-state whose
-              # level we could not read would silently drop the attribute. The level is
-              # re-read here rather than reusing cur_bri because the wake above may have
-              # just corrected it, and the corrected value is the one worth saving.
-              - if:
-                  - condition: template
-                    value_template: >-
-                      {{ intent == 'observe' and
-                         states(target_light_id) in ['on', 'off'] and
-                         not (is_state(target_light_id, 'on') and
-                              (state_attr(target_light_id, 'brightness') is none or
-                               (state_attr(target_light_id, 'brightness') | int(0)
-                                  <= recovery_brightness_threshold | int and
-                                not (from_on and not device_originated)))) }}
-                then:
-                  - variables:
-                      snapshot_json: >-
-                        {% set st = states(target_light_id) %}
-                        {%- set ns = namespace(d={'state': st}) %}
-                        {%- if st == 'on' %}
-                        {%- for a in saved_attributes %}
-                        {%- set v = state_attr(target_light_id, a) %}
-                        {%- if v is not none %}{% set ns.d = dict(ns.d, **{a: v}) %}{% endif %}
-                        {%- endfor %}
-                        {%- endif %}
-                        {{ ns.d | to_json }}
-                  - service: input_text.set_value
-                    target:
-                      # Templated (not !input) so an empty/unset store doesn't put an
-                      # invalid literal entity_id in the target at config-load validation.
-                      # Guarded by has_store, so it only runs with a real helper set.
-                      entity_id: "{{ state_store_id }}"
-                    data:
-                      value: "{{ snapshot_json | trim }}"
-              # ── Re-assert a restore that ended ON (reassert_after_turn_on) ───
-              # The restore's turn-on is exactly the fragile first turn-on after the
-              # Zigbee link came back, and with quiet_recovery outside the host-boot
-              # window it is not primed. If fixtures drop after it but the group keeps
-              # reading ON (all_members_off, a lost member report), the assert loop is
-              # satisfied and the room stays dark. The light_on_held re-assert at the
-              # top cannot cover this: it fires 5 s after the restore's off→on, while
-              # this run still holds the mode:single slot, and is dropped. So send the
-              # same bare turn-on here. When the restore held, the assert loop's last
-              # pass already waited ≥ 5 s after its last drive (1 s + the 4 s watch
-              # timing out, then the settle), so this lands after the drop. Gated on the live switch too, i.e. after the
-              # sync: a restore the user overrode to OFF is left alone. Before the AL
-              # release, so AL's re-adapt (and its own light_ct re-assert) comes after.
-              - if:
-                  - condition: template
-                    value_template: >-
-                      {{ reassert_after_turn_on and intent == 'restore' and not bare_restore
-                         and is_state(target_light_id, 'on')
-                         and is_state(grenton_switch_id, 'on') }}
-                then:
-                  - service: light.turn_on
-                    target:
-                      entity_id: !input target_light
-              # ── Hand back to Adaptive Lighting ───────────────────────────────
-              # Only when an AL switch is configured for this light. Every attributed
-              # turn_on this branch issued — the prime loop, the restore snapshot, the
-              # needs_wake brightness — is seen by AL (with take_over_control on) as a
-              # manual override, so AL stops adapting the light until it is next turned
-              # off and on. On a light left on after an outage that means it sits frozen
-              # at the recovery colour/brightness for hours. Clearing manual_control here
-              # tells AL "that was not a human" and returns the light to the curve.
-              #
-              # LAST, after the save on purpose: needs_wake is intent=='observe', so the
-              # save above runs on that path too, and clearing AL before it would let AL
-              # start re-adapting and the save could snapshot a mid-adapt value. Read the
-              # state, persist it, THEN release AL.
-              #
-              # Guarded on is_state('on'): a restore that ends 'off' either commanded
-              # nothing or sent a light.turn_off, and AL resets manual control on every
-              # turn_off — which also clears the latch of the boot-glow off's ON at the
-              # threshold and the manual mark set before the delivery check (after which
-              # the first assert pass always commands). So nothing is left latched.
-              # Only the restore and needs_wake paths attribute the light;
-              # ordinary observe on/off does not, hence the intent test rather than
-              # clearing unconditionally. A bare restore (a CLU restart) attributes
-              # nothing, so it releases nothing — a genuine manual override survives.
-              #
-              # entity_id targets the AL switch; `lights` scopes the clear to this one
-              # light so sibling lights on the same AL instance keep any genuine manual
-              # override. set_manual_control:false re-adapts immediately in current AL;
-              # if a future version defers it to the next cycle, follow with
-              # adaptive_lighting.apply.
-              #
-              # Also on an observe run of an off → on that nothing in HA asked for
-              # (device_originated: a context HA minted for the report; on an ON only
-              # clause 1 of `unintentional_change` applies) — 2026-12-20. With
-              # take_over_control and detect_non_ha_changes: false, AL marks brightness
-              # and colour manual on EVERY off → on whose context is not that of the last
-              # light.turn_on it saw (`_respond_to_off_to_on_event`). A command confirmed
-              # more than 5 s after it was sent gets a minted context and so is taken
-              # for an external turn-on. 2026-12-19 19:15: the spurious-off re-drive of
-              # the lone dining-table spot stalled in the mesh (route errors, a 10 s ZCL
-              # timeout), the spot reported ON 6.9 s after the last turn_on (trace
-              # f3f0234d), and AL left it at 255 / 2320 K for 5 h while the room dimmed.
-              # Groups are rarely hit (Z2M publishes a group's ON at once, in our
-              # context), but a fixture's late report or a DND fixture coming back ON
-              # is the same case. On→off resets AL's manual control, so a flag present
-              # after an off → on was set by this turn-on and no deliberate change is
-              # cleared; a turn-on from the HA app carries user_id and never matches.
-              # A boot-level ON never gets here (self-boot restore, or the
-              # fixtures_keep_state stop).
-              - if:
-                  - condition: template
-                    value_template: >-
-                      {{ has_al and is_state(target_light_id, 'on')
-                         and ((intent == 'restore' and not bare_restore) or needs_wake
-                              or (intent == 'observe'
-                                  and trigger.id in ['light_changed', 'light_low']
-                                  and trigger.from_state.state == 'off'
-                                  and trigger.to_state.state == 'on'
-                                  and device_originated)) }}
-                then:
-                  - delay: "00:00:01"
-                  - service: adaptive_lighting.set_manual_control
-                    target:
-                      # Templated (not !input) so an empty/unset switch doesn't put an
-                      # invalid literal entity_id in the target at config-load validation.
-                      # Guarded by has_al, so it only runs with a real AL switch set.
-                      entity_id: "{{ adaptive_lighting_switch_id }}"
-                    data:
-                      lights: ["{{ target_light_id }}"]
-                      manual_control: false
-
-      # ─────────────────────────────────────────────────────────────────────────
-      # CATCH-ALL: the light is the source of truth — sync the switch to it and touch
-      # nothing else. Takes the Grenton switch's own recovery on instances without the
-      # pipeline (on restore_previous instances with a store the pipeline claims it,
-      # to tell a track's boot glow from its real state — see the pipeline header),
-      # plus every light-side event the pipeline above did not claim: on
-      # light_source_of_truth instances, and on restore_previous instances with no
-      # state store configured. A Grenton CLU restart (integration ≥ 0.5.0: unavailable
-      # → boot default) lands here on those instances, so the switch is put back to
-      # what the light shows instead of the light following the boot default. (A
-      # press made during an outage was claimed by Scenario A, see outage_press.)
-      #
-      # `light_changed` is HERE, not only in the pipeline, on purpose: the pipeline is
-      # gated on `restore_previous and has_store`, so on a source-of-truth instance an
-      # ordinary light-side on/off would otherwise match no branch and never reach the
-      # switch. This is the ungated home for that sync — it restores the pre-27eb974
-      # Scenario B behaviour for those instances. `light_low` is deliberately NOT added:
-      # a boot-level brightness drop leaves on/off unchanged, so the sync below would be
-      # a no-op — brightness/priming is a restore_previous-only concern. On a
-      # restore_previous instance the pipeline claims `light_changed` first (first match
-      # wins), so this branch never sees it there. A device-originated off while the
-      # switch is on is also claimed earlier, by the spurious-firmware-off branch, so a
-      # source-of-truth instance no longer syncs its switch off on that firmware glitch.
-      #
-      # MUST STAY LAST — the pipeline above takes what it needs first, and only what
-      # it leaves behind should land here.
-      # ─────────────────────────────────────────────────────────────────────────
-      - conditions:
-          - condition: trigger
-            id:
-              - "grenton_recovered"
-              - "light_changed"
-              - "light_recovered"
-              - "ha_start"
-        sequence:
-          # Settle, then wait for a brightness reading before reading state (see the
-          # pipeline above). A no-op when the light is off or already reporting a level.
-          - delay: "00:00:01"
-          - wait_template: >-
-              {{ not is_state(target_light_id, 'on') or
-                 state_attr(target_light_id, 'brightness') is not none }}
-            timeout: "00:00:03"
-          - choose:
-              - conditions:
-                  - condition: state
-                    entity_id: !input target_light
-                    state: "on"
-                  - condition: state
-                    entity_id: !input grenton_switch
-                    state: "off"
-                sequence:
-                  - service: switch.turn_on
-                    target:
-                      entity_id: !input grenton_switch
-              - conditions:
-                  - condition: state
-                    entity_id: !input target_light
-                    state: "off"
-                  - condition: state
-                    entity_id: !input grenton_switch
-                    state: "on"
-                sequence:
-                  - service: switch.turn_off
-                    target:
-                      entity_id: !input grenton_switch
+  # A lone bulb that still reports ON missed the OFF (or Zigbee2MQTT is still waiting
+  # for an earlier answer, up to 10 s). Once more, unless something newer happened.
+  - if: "{{ managed and drive == 'off' }}"
+    then:
+      - delay: 12
+      - if: >-
+          {{ is_state(light_id, 'on')
+             and (states(store_id) | from_json(default={})).at | default(0) | int(0)
+                 == new_at | int }}
+        then:
+          - action: input_text.set_value
+            target:
+              entity_id: "{{ store_id }}"
+            data:
+              value: >-
+                {{ dict(states(store_id) | from_json(default={}),
+                        state='off', at=(now().timestamp() * 1000) | int + 1) | to_json }}
+          - action: light.turn_off
+            target:
+              entity_id: !input target_light
